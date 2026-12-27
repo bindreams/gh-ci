@@ -78,7 +78,7 @@ def run_watch(
 
     head_sha = meta.get("headRefOid") if meta else None
     # If the GraphQL rollup didn't surface a head SHA (e.g. the PR has no
-    # commits visible via that query, or a fixture inconsistency), fall back
+    # commits visible via that query), fall back
     # to the REST head.sha — it's always present for an open PR. Seeding
     # state.head_sha from REST avoids emitting a spurious push event
     # on the first tick where GraphQL recovers a non-null headRefOid.
@@ -254,8 +254,6 @@ def _resolution_line(
     ignore_rules: list[IgnoreRule] | None = None,
 ) -> str:
     if isinstance(target, PrTarget):
-        # Include a workflow run id and its
-        # status if any non-ignored Actions checks have been surfaced.
         run_info = _first_actions_run_info(items or [], ignore_rules or [])
         if run_info is not None:
             run_id, status_text = run_info
@@ -263,7 +261,6 @@ def _resolution_line(
                 f"Watching run {run_id} ({status_text}) on PR #{target.pr_number} "
                 f"in {target.owner}/{target.repo}"
             )
-        # Fallback: no Actions runs surfaced yet — show PR + head SHA.
         sha = f" (head {head_sha[:7]})" if head_sha else ""
         return f"Watching PR #{target.pr_number} in {target.owner}/{target.repo}{sha}"
     if isinstance(target, RunTarget):

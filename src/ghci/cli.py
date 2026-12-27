@@ -90,7 +90,6 @@ def main(
             return _do_status(args, gh_get=gh_get, gh_graphql_fn=gh_graphql_fn,
                               out=out, err=err, palette=palette)
         if args.subcommand == "watch":
-            # Late import to avoid pulling watch deps when not needed.
             from ghci.watch.loop import run_watch, timeout_summary
             from ghci.watch.retry import DeadlineReached
             try:

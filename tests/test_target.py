@@ -13,7 +13,7 @@ from ghci.target import (
 
 
 def _fake_gh_get(default_branch: str = "main"):
-    """A fake gh_api_get that returns {default_branch: ...} for repo lookups."""
+    """A fake GitHub.get that returns {default_branch: ...} for repo lookups."""
 
     def _get(path: str, *, host: str | None = None, paginate: bool = False):
         assert path.startswith("/repos/")

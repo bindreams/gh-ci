@@ -11,7 +11,7 @@ Replaces hand-rolled `gh run watch` + `gh pr checks` loops with a tool that:
 
 ## Install
 
-Requires [`gh`](https://cli.github.com/), logged in (`gh auth login`) or with `GH_TOKEN` set. gh-ci takes the login from it and sends its requests to GitHub itself.
+Requires [`gh`](https://cli.github.com/), logged in (`gh auth login`) or with `GH_TOKEN` set. gh-ci takes the login from it and sends its requests to GitHub itself. `watch` retries network and server failures, but GitHub's rate limit ends it (exit 6).
 
 ```sh
 uv tool install ~/src/gh-ci                              # local clone

@@ -10,6 +10,7 @@ import ssl
 import struct
 import sys
 import threading
+import time
 from contextlib import contextmanager
 from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -139,6 +140,30 @@ def test_get_follows_pages_and_joins_them(server, github):
                 headers={"Link": f'<{server.url}/jobs?per_page=2&page=2>; rel="next"'})
     server.json("/jobs?per_page=2&page=2", {"total_count": 3, "jobs": [3]})
     assert github.get("/jobs?per_page=2", paginate=True) == {"total_count": 3, "jobs": [1, 2, 3]}
+
+
+def test_time_limit_is_for_all_pages_together(server, github):
+    # Pages without end, or nearly: a limit for each page alone would let the call reach the last one.
+    last = time.monotonic() + 5
+
+    def answer(handler) -> None:
+        body = b'{"jobs": []}'
+        handler.send_response(200)
+        if time.monotonic() < last:
+            handler.send_header("Link", f'<{server.url}/jobs>; rel="next"')
+        handler.send_header("Content-Length", str(len(body)))
+        handler.end_headers()
+        handler.wfile.write(body)
+
+    server.routes["/jobs"] = answer
+    with pytest.raises(GitHubTransientError):
+        github.get("/jobs", paginate=True, time_limit=0.3)
+
+
+def test_no_request_is_sent_when_no_time_is_left(server, github):
+    with pytest.raises(GitHubTransientError, match="no time left"):
+        github.get("/x", time_limit=0)
+    assert server.requests == []
 
 
 def test_next_page_on_another_server_is_refused(server, github):
@@ -441,6 +466,7 @@ def test_endless_redirect_is_not_transient(server, github):
     (".corp.example", "corp.example", True),
     ("*.corp.example", "git.corp.example", False),
     ("corp.example", "corp.example", False),
+    ("*corp.example", "git.corp.example", True),
     ("corp.example", "notcorp.example", True),
     ("other.example, git.corp.example", "git.corp.example", False),
     ("*", "git.corp.example", False),
@@ -458,13 +484,13 @@ def test_endless_redirect_is_not_transient(server, github):
 ])
 def test_proxy_for(no_proxy, host, proxied):
     env = {"HTTPS_PROXY": "http://proxy.corp:3128", "NO_PROXY": no_proxy}
-    assert proxy_for(httpx.URL(f"https://{host}/x"), env) == ("http://proxy.corp:3128" if proxied else None)
+    assert proxy_for(httpx.URL(f"https://{host}/x"), env) == (("HTTPS_PROXY", "http://proxy.corp:3128") if proxied else None)
 
 
 @pytest.mark.parametrize("env, proxy", [
     ({}, None),
-    ({"https_proxy": "http://p:1"}, "http://p:1"),
-    ({"HTTPS_PROXY": "p:1"}, "http://p:1"),
+    ({"https_proxy": "http://p:1"}, ("https_proxy", "http://p:1")),
+    ({"HTTPS_PROXY": "p:1"}, ("HTTPS_PROXY", "http://p:1")),
     ({"HTTP_PROXY": "http://p:1"}, None),
     ({"HTTPS_PROXY": "http://p:1", "no_proxy": "api.github.com"}, None),
 ])
@@ -711,6 +737,11 @@ def test_gh_that_does_not_answer_is_given_up(tmp_path: Path):
         gh_auth_token("github.com", 0.3, gh=command)
 
 
+def test_gh_that_cannot_run_says_so(tmp_path: Path):
+    with pytest.raises(GitHubError, match="gh could not be run"):
+        gh_auth_token("github.com", 60, gh=[str(tmp_path)])  # a directory
+
+
 def test_missing_gh_says_so(tmp_path: Path):
     with pytest.raises(GitHubError, match="gh is not installed"):
         gh_auth_token("github.com", 60, gh=[str(tmp_path / "gh")])
@@ -777,6 +808,39 @@ def test_long_download_may_outlast_the_limit_of_a_request(server, tmp_path: Path
     server.routes["/log"] = answer
     gh = _github(server.url, request_limit=60, silence_limit=1000)
     assert gh.download("/log", _path_that_runs(outlast, tmp_path / "a.log")) == 40
+
+
+def test_long_download_may_outlast_the_limit_of_silence(server, tmp_path: Path):
+    # Three pieces, 20 seconds apart by the client's clock.
+    received = threading.Semaphore(0)
+
+    def after_piece(loop) -> None:
+        _pass_time(loop, 20)
+        received.release()
+
+    class Hooked(type(tmp_path)):
+        def open(self, *args, **kwargs):
+            file = super().open(*args, **kwargs)
+            write = file.write
+
+            class File:
+                def __enter__(self): return self
+                def __exit__(self, *exc): file.close()
+
+                def write(self, data):
+                    loop = asyncio.get_running_loop()
+                    loop.call_soon(after_piece, loop)
+                    return write(data)
+            return File()
+
+    def answer(handler) -> None:
+        handler.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Length: 30\r\n\r\n")
+        for _ in range(3):
+            handler.wfile.write(b"x" * 10)
+            received.acquire()
+
+    server.routes["/log"] = answer
+    assert _github(server.url, silence_limit=30).download("/log", Hooked(tmp_path / "a.log")) == 30
 
 
 def test_log_is_asked_for_uncompressed_and_refused_otherwise(server, github, tmp_path: Path):

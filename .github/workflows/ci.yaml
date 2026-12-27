@@ -31,8 +31,9 @@ jobs:
           # Empty: uv reads .python-version.
           python-version: ${{ matrix.python == 'oldest' && '3.10' || '' }}
       - run: uv run --locked --all-groups pytest
-      # The tests never reach GitHub; this uses its real certificate and gh. A merged pull request exits 4.
-      - run: uv run --locked gh-ci status https://github.com/bindreams/gh-ci/pull/8 || [ $? -eq 4 ]
+      # The tests never reach GitHub or install the package. This does both, with the newest dependencies as a user
+      # gets them. A merged pull request exits 4.
+      - run: uvx --from . gh-ci status https://github.com/bindreams/gh-ci/pull/8 || [ $? -eq 4 ]
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}

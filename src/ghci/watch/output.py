@@ -18,9 +18,7 @@ _CONCLUSION_WORDS = {
     "stale": "stale",
 }
 
-# Parallel to _CONCLUSION_WORDS — drives the color of the trailing conclusion
-# word on event lines. Same _GroupStyle the summary uses, so the two surfaces
-# never drift. A parity test asserts the key sets are equal.
+# Colors the conclusion word on event lines like the summary's groups. Same keys as _CONCLUSION_WORDS.
 _CONCLUSION_STYLE: dict[str, _GroupStyle] = {
     "success": _GroupStyle.PASSED,
     "failure": _GroupStyle.FAILED,

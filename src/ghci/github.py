@@ -47,6 +47,8 @@ def gh_auth_token(host: str, time_limit: float, *, gh: Sequence[str] = ("gh",)) 
                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     except FileNotFoundError as e:
         raise GitHubError("gh is not installed; gh-ci takes your GitHub login from it") from e
+    except OSError as e:
+        raise GitHubError(f"gh could not be run: {e}") from e
     try:
         out, err = proc.communicate(timeout=time_limit)
     except subprocess.TimeoutExpired as e:
@@ -66,16 +68,16 @@ def gh_auth_token(host: str, time_limit: float, *, gh: Sequence[str] = ("gh",)) 
 # Proxies =====
 
 
-def proxy_for(url: httpx.URL, env: Mapping[str, str]) -> str | None:
-    """The proxy gh would use: from HTTPS_PROXY (HTTP_PROXY for http) unless NO_PROXY names the host. The system's own
+def proxy_for(url: httpx.URL, env: Mapping[str, str]) -> tuple[str, str] | None:
+    """The proxy gh would use, as (variable that names it, its address): from HTTPS_PROXY (HTTP_PROXY for http) unless NO_PROXY names the host. The system's own
     proxy settings do not count, for gh neither."""
-    def var(name: str) -> str:
-        return env.get(name) or env.get(name.lower()) or ""
+    def var(name: str) -> tuple[str, str]:
+        return next(((n, env[n]) for n in (name, name.lower()) if env.get(n)), (name, ""))
 
-    proxy = var(f"{url.scheme.upper()}_PROXY")
-    if not proxy or _goes_direct(url, var("NO_PROXY")):
+    variable, address = var(f"{url.scheme.upper()}_PROXY")
+    if not address or _goes_direct(url, var("NO_PROXY")[1]):
         return None
-    return proxy if "://" in proxy else f"http://{proxy}"
+    return variable, address if "://" in address else f"http://{address}"
 
 
 def _goes_direct(url: httpx.URL, no_proxy: str) -> bool:
@@ -100,7 +102,7 @@ def _goes_direct(url: httpx.URL, no_proxy: str) -> bool:
             except ValueError:
                 pass  # a host name
         else:
-            name = entry.removeprefix("*")  # a leading dot leaves out the domain itself
+            name = entry[1:] if entry.startswith("*.") else entry  # a leading dot leaves out the domain itself
             # An international name: in its own script and as sent.
             for host in (url.host, url.raw_host.decode()):
                 if name and (host == name or host.endswith(f".{name.removeprefix('.')}")):
@@ -136,8 +138,7 @@ class _Transport(httpx.AsyncBaseTransport):
         self._used: list[httpx.AsyncHTTPTransport] = []
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
-        variable = f"{request.url.scheme.upper()}_PROXY"
-        address = proxy_for(request.url, os.environ)
+        variable, address = proxy_for(request.url, os.environ) or (None, None)
         if not _has_possible_port(request.url):
             raise GitHubError(f"{request.url.netloc.decode()} is not an address gh-ci can use")
         proxy = _parse_proxy(address, variable) if address is not None else None
@@ -278,7 +279,7 @@ class GitHub:
         return bytes_written
 
     def _request(self, method: str, url: httpx.URL, *, host: str, ends: float, **kwargs: Any) -> httpx.Response:
-        """The successful response, read by `read`. All failures but the disk's are GitHubErrors."""
+        """The successful response. All failures but the disk's are GitHubErrors."""
         if host not in self._tokens:
             self._tokens[host] = self._token_for(host, self._limit(ends))
         try:

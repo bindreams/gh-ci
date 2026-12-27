@@ -427,7 +427,7 @@ def test_fetch_branch_tip_other_errors_propagate():
 
 
 def test_placeholder_synthesized_for_queued_actions_suite_with_no_jobs():
-    # Reproduces hole#440: a fast check is done (in contexts) while a real CI
+    # A fast check is done (in contexts) while a real CI
     # run is queued with zero job check runs (only present as a check suite).
     fn = _gh_graphql_returning(_graphql_payload(
         [_checkrun_actions_node(name="Validate PR title", workflow="Semantic PR Title",

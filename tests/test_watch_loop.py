@@ -318,6 +318,23 @@ def test_lag_line_names_both_commits(fake_gh):
     assert "PR shows old, branch is at new" in stderr
 
 
+def test_push_after_a_lag_is_a_new_push(fake_gh):
+    fake_gh.set_get("/repos/o/r/pulls/1", _pr_meta())
+    running = [_node("build", status="IN_PROGRESS", conclusion=None)]
+    fake_gh.queue_graphql(
+        _graphql_payload(running, head_sha="old", branch_tip="new"),
+        _graphql_payload(running, head_sha="old", branch_tip="new"),
+        _graphql_payload(running, head_sha="new"),
+        _graphql_payload(running, head_sha="newer"),
+        _graphql_payload([_node("build", conclusion="SUCCESS")], head_sha="newer"),
+    )
+    code, _, stderr, _ = _run_watch_pr(fake_gh, interval=5.0)
+    assert code == 0
+    assert stderr.count("PR behind its branch") == 1
+    assert stderr.count("PR synced — now watching SHA new\n") == 1
+    assert stderr.count("New push — now watching SHA newer") == 1
+
+
 def test_pr_synced_then_no_checks_exits_4_after_window(fake_gh):
     fake_gh.set_get("/repos/o/r/pulls/1", _pr_meta())
     fake_gh.queue_graphql(
@@ -713,7 +730,7 @@ def test_initial_head_sha_falls_back_to_rest_when_graphql_null(fake_gh):
     # The regression's real assertion: no spurious push line was
     # emitted on tick 1, because state.head_sha was seeded from REST at
     # init time. (The resolution line now leads with the workflow run id
-    # per the plan, so the head SHA is not necessarily in stderr.)
+    # so the head SHA is not necessarily in stderr.)
     assert "New push" not in stderr
 
 
@@ -742,10 +759,10 @@ def test_push_event_emitted(fake_gh):
     assert "newsha2"[:7] in stderr
 
 
-# Spec divergences S1, S2, S5, S6 (PR-target wording / summary groups) =====
+# PR-target wording and summary groups =====
 
 
-# S1: resolution line wording for PR targets
+# Resolution line wording for PR targets
 def test_s1_resolution_line_includes_run_id_when_actions_present(fake_gh):
     # PR has at least one actions check → resolution line includes the run id.
     fake_gh.set_get("/repos/o/r/pulls/1", _pr_meta())
@@ -762,7 +779,7 @@ def test_s1_resolution_line_includes_run_id_when_actions_present(fake_gh):
     )
     code, _, stderr, _ = _run_watch_pr(fake_gh, interval=5.0)
     assert code == 0
-    # Plan format: "Watching run 100 (in progress) on PR #1 in o/r"
+    # "Watching run 100 (in progress) on PR #1 in o/r"
     # (run id 100 comes from _node default workflowRun.databaseId=100;
     # status "in progress" comes from first CheckItem at resolution time.)
     assert "Watching run 100 (in progress) on PR #1 in o/r" in stderr
@@ -827,7 +844,7 @@ def test_s1_resolution_line_falls_back_to_sha_when_no_actions(fake_gh):
     assert "Watching PR #1 in o/r (head deadbee)" in stderr
 
 
-# S2: stalled-check message format
+# Stalled-check message format
 def test_s2_stalled_message_quotes_name_and_uses_plan_wording(fake_gh):
     fake_gh.set_get("/repos/o/r/pulls/1", _pr_meta())
     fake_gh.queue_graphql(*[
@@ -851,7 +868,7 @@ def test_s2_stalled_message_quotes_name_and_uses_plan_wording(fake_gh):
     assert "Result: required check stalled" in summary
 
 
-# S5: include In progress group on red and stalled exits
+# Include In progress group on red and stalled exits
 def test_s5_red_exit_includes_in_progress_group(fake_gh):
     fake_gh.set_get("/repos/o/r/pulls/1", _pr_meta())
     # First snapshot already has a red and an in-flight non-ignored job.
@@ -884,7 +901,7 @@ def test_s5_stalled_exit_includes_in_progress_group(fake_gh):
     assert "In progress: other-job" in summary
 
 
-# S6: items with status=completed conclusion=None get an Unknown group
+# Items with status=completed conclusion=None get an Unknown group
 def test_s6_completed_without_conclusion_grouped_as_unknown(fake_gh):
     fake_gh.set_get("/repos/o/r/pulls/1", _pr_meta())
     # A passing job (so we hit exit 0) plus a pathological completed/no-
@@ -993,7 +1010,7 @@ def test_watch_resolution_line_dimmed_when_palette_enabled(fake_gh):
     assert "Watching" in stderr_output
 
 
-# Pending check-suite gate (hole#440 false green) =====
+# Pending check-suite gate (false green) =====
 
 
 def test_watch_does_not_green_while_actions_suite_queued(fake_gh):
@@ -1264,9 +1281,13 @@ def test_hanging_graphql_call_does_not_outlast_the_deadline(fake_gh):
     assert clock.now() == 35.0
 
 
-def test_poll_out_of_time_sends_no_further_request(fake_gh):
+def test_poll_out_of_time_leaves_none_for_its_next_request(fake_gh):
     fake_gh.set_get("/repos/o/r/pulls/1", _pr_meta())
-    clock, err = FakeClock(), io.StringIO()
+    clock, limits = FakeClock(), []
+
+    def graphql(query, *, time_limit, **kwargs):
+        limits.append(time_limit)
+        raise GitHubTransientError("no time left")  # as GitHub.graphql does then
 
     def slow_get(path, *, time_limit, **kwargs):
         clock.advance(time_limit)
@@ -1276,10 +1297,9 @@ def test_poll_out_of_time_sends_no_further_request(fake_gh):
         run_watch(
             target=PrTarget(owner="o", repo="r", host="github.com", pr_number=1),
             ignore_rules=[], interval=10.0, timeout=35.0, stalled_timeout=60.0,
-            clock=clock, stderr=err, gh_get=slow_get, gh_graphql_fn=fake_gh.gh_graphql,
+            clock=clock, stderr=io.StringIO(), gh_get=slow_get, gh_graphql_fn=graphql,
         )
-    assert fake_gh.graphql_calls == []
-    assert "used up its time" in err.getvalue()
+    assert limits and all(limit <= 0 for limit in limits)
 
 
 def test_slow_answers_do_not_delay_the_stall_verdict(fake_gh):

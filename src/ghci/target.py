@@ -15,7 +15,7 @@ class EmptyTargetError(ValueError):
 
     Triggered when a WorkflowTarget's branch doesn't exist, or (status, logs)
     the branch tip has no run of the workflow yet. The CLI surfaces this as
-    exit code 2 with a clear message.
+    exit code 2.
     """
 
 

@@ -189,19 +189,13 @@ def test_required_check_in_expected_state_stalls_after_timeout():
     assert len(stalled) == 1
 
 
-def test_required_check_timer_resets_on_status_change():
-    item_pending = _item("x", kind="status_context", status="pending",
-                          required=True, workflow_name=None)
-    state = initial_state([item_pending])
-    state, _, _ = update_state(state, [item_pending], now=0.0)
-
-    # Status moves from pending to in_progress (still a CheckRun-like change)
-    item_active = _item("x", kind="status_context", status="completed",
-                         conclusion="success", required=True, workflow_name=None)
-    state, _, _ = update_state(state, [item_active], now=50.0)
-    # Timer cleared, can't be stalled
-    assert not stalled_required_keys(state, now=200.0, stalled_timeout=60.0,
-                                     ignore_rules=[])
+def test_required_check_timer_ends_when_the_check_reports():
+    expected = _item("x", kind="status_context", status="expected", required=True, workflow_name=None)
+    state = initial_state([expected])
+    state, _, _ = update_state(state, [expected], now=0.0)
+    reported = _item("x", kind="status_context", status="pending", required=True, workflow_name=None)
+    state, _, _ = update_state(state, [reported], now=50.0)
+    assert not stalled_required_keys(state, now=200.0, stalled_timeout=60.0, ignore_rules=[])
 
 
 def test_non_required_check_never_stalls():

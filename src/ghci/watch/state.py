@@ -79,13 +79,10 @@ def update_state(
                 next_state.timer_starts[_key(it)] = now
         # Anchor the quiescence baseline at the push instant, so the
         # post-push idle window is measured from here, not from the next poll.
-        # (Instant staleness is already prevented by the timer reseed above and
-        # by the loop skipping exit-evaluation on the push tick.)
         next_state.last_active = now
         return next_state, [], True
 
     events: list[Event] = []
-    new_keys = {_key(it) for it in new_items}
 
     for it in new_items:
         key = _key(it)
@@ -120,12 +117,6 @@ def update_state(
                 next_state.timer_starts[key] = state.timer_starts[key]
             else:
                 next_state.timer_starts[key] = now
-        # A reported item gets no timer.
-
-    # Drop timers for checks that disappeared entirely.
-    for key in list(state.timer_starts):
-        if key not in new_keys:
-            next_state.timer_starts.pop(key, None)
 
     # Run-level liveness: the run is "active" this poll if any non-ignored item
     # is currently in_progress (level signal — a slow build emits no events for
@@ -174,8 +165,7 @@ def stalled_required_keys(
     Gated on whole-run quiescence: while the run is making progress (any job
     in_progress, or a state change within the timeout window) an unreported
     required check is legitimately waiting (e.g. blocked on a needs: upstream),
-    not stalled. Only once the run has been quiescent for the full timeout do
-    we escalate.
+    not stalled.
     """
     if state.last_active is None or now - state.last_active <= stalled_timeout:
         return []

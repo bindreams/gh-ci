@@ -54,13 +54,7 @@ def run_logs(
         return 2
 
     # Determine list of runs to process.
-    try:
-        runs = _resolve_runs_for_target(
-            target, gh_get=gh_get, gh_graphql_fn=gh_graphql_fn, host=host,
-        )
-    except GitHubError as e:
-        print(p.style(f"GitHub: {e}", color="red"), file=err)
-        return 6
+    runs = _resolve_runs_for_target(target, gh_get=gh_get, gh_graphql_fn=gh_graphql_fn, host=host)
 
     if not runs:
         print(p.style("No matching runs to download logs for.", color="yellow"), file=err)
@@ -228,7 +222,7 @@ def _resolve_runs_for_target(
             # Synthetic check-suite placeholder: a queued/failed run with no
             # job check runs. It carries a real run_id but has no logs to
             # download; once the run produces jobs, those real items drive
-            # collection here. Skip it so `logs` behavior is unchanged.
+            # collection here.
             continue
         if item.run_id in seen:
             continue

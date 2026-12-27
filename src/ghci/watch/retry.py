@@ -69,10 +69,7 @@ class Retry:
     def _within(self, ends: float) -> Within:
         def limit(request: Callable[..., Any]) -> Callable[..., Any]:
             def call(*args: Any, **kwargs: Any) -> Any:
-                left = ends - self.clock.now()
-                if left <= 0:
-                    raise GitHubTransientError("earlier requests of this poll used up its time")
-                return request(*args, time_limit=left, **kwargs)
+                return request(*args, time_limit=ends - self.clock.now(), **kwargs)
             return call
         return limit
 

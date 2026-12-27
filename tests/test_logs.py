@@ -122,7 +122,7 @@ def test_manifest_schema(fake_gh, tmp_path):
     assert manifest["schema_version"] == 1
     assert manifest["target_kind"] == "job"
     assert manifest["run_id"] == 1000
-    # NOW is a naive datetime (2026-05-25 14:30:00). Per Option A semantics,
+    # NOW is a naive datetime (2026-05-25 14:30:00).
     # naive datetimes are assumed to be UTC, so the formatted value must
     # match exactly — not just "contain 'Z'".
     assert manifest["fetched_at_utc"] == "2026-05-25T14:30:00Z"
@@ -143,7 +143,7 @@ def test_manifest_schema(fake_gh, tmp_path):
 
 
 def test_manifest_fetched_at_utc_converts_aware_datetime(fake_gh, tmp_path):
-    """Regression for bug #8: a tz-aware `now` (e.g. Berlin UTC+2) must be
+    """A tz-aware `now` (e.g. Berlin UTC+2) must be
     converted to UTC before being formatted into `fetched_at_utc`. A naive
     `nowdt.strftime("%Y-%m-%dT%H:%M:%SZ")` would have silently labeled the
     local wall-clock time as UTC, which is incorrect."""
@@ -533,7 +533,7 @@ def test_fork_pr_target_uses_check_runs_rollup(fake_gh, tmp_path):
 
 
 def test_final_summary_counts_partials_in_written(fake_gh, tmp_path):
-    """Regression for bug #9: the final 'Wrote N logs (...)' line should count
+    """The final 'Wrote N logs (...)' line should count
     every log file we wrote — including .partial.log files — toward N. The
     partial bucket is a subset breakdown, not a separate disjoint group.
 
