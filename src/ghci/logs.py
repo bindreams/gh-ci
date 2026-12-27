@@ -17,7 +17,7 @@ from ghci.checks import (
     fetch_workflow_tip_run_or_raise,
 )
 from ghci.colors import Palette, ensure_palette
-from ghci.gh import GhError, gh_api_download, gh_api_get, gh_api_graphql, parse_http_status
+from ghci.github import BrokenDownloadError, GitHubError
 from ghci.ignore import IgnoreRule
 from ghci.target import (
     JobTarget,
@@ -25,7 +25,6 @@ from ghci.target import (
     ResolvedTarget,
     RunTarget,
     WorkflowTarget,
-    host_for_gh,
 )
 
 
@@ -39,15 +38,15 @@ def run_logs(
     ignore_rules: list[IgnoreRule],
     output_dir: Path | None,
     stderr: TextIO | None = None,
-    gh_get: Callable[..., Any] = gh_api_get,
-    gh_graphql_fn: Callable[..., dict] = gh_api_graphql,
-    gh_download_fn: Callable[..., int] = gh_api_download,
+    gh_get: Callable[..., Any],
+    gh_graphql_fn: Callable[..., dict],
+    gh_download_fn: Callable[..., int],
     now: datetime | None = None,
     palette: Palette | None = None,
 ) -> int:
     err = stderr or sys.stderr
     p = ensure_palette(palette)
-    host = host_for_gh(target)
+    host = target.host
     nowdt = now or datetime.now(timezone.utc)
 
     out_dir = _resolve_output_dir(output_dir, err=err, palette=p)
@@ -59,8 +58,8 @@ def run_logs(
         runs = _resolve_runs_for_target(
             target, gh_get=gh_get, gh_graphql_fn=gh_graphql_fn, host=host,
         )
-    except GhError as e:
-        print(p.style(f"gh error: {e}", color="red"), file=err)
+    except GitHubError as e:
+        print(p.style(f"GitHub: {e}", color="red"), file=err)
         return 6
 
     if not runs:
@@ -157,7 +156,7 @@ def _resolve_runs_for_target(
     *,
     gh_get: Callable[..., Any],
     gh_graphql_fn: Callable[..., dict],
-    host: str | None,
+    host: str,
 ) -> list[dict]:
     """Return list of {run_id, jobs, workflow_name, run_url}."""
     if isinstance(target, JobTarget):
@@ -181,7 +180,7 @@ def _resolve_runs_for_target(
             host=host,
         )
         jobs_data = gh_get(
-            f"/repos/{target.owner}/{target.repo}/actions/runs/{target.run_id}/jobs",
+            f"/repos/{target.owner}/{target.repo}/actions/runs/{target.run_id}/jobs?per_page=100",
             host=host, paginate=True,
         )
         return [{
@@ -197,7 +196,7 @@ def _resolve_runs_for_target(
             branch=target.branch, host=host, gh_get=gh_get,
         )
         jobs_data = gh_get(
-            f"/repos/{target.owner}/{target.repo}/actions/runs/{run['id']}/jobs",
+            f"/repos/{target.owner}/{target.repo}/actions/runs/{run['id']}/jobs?per_page=100",
             host=host, paginate=True,
         )
         return [{
@@ -242,7 +241,7 @@ def _resolve_runs_for_target(
             host=host,
         )
         jobs_data = gh_get(
-            f"/repos/{target.owner}/{target.repo}/actions/runs/{run_id}/jobs",
+            f"/repos/{target.owner}/{target.repo}/actions/runs/{run_id}/jobs?per_page=100",
             host=host, paginate=True,
         )
         results.append({
@@ -260,7 +259,7 @@ def _resolve_runs_for_target(
 def _download_one_job(
     owner: str,
     repo: str,
-    host: str | None,
+    host: str,
     job: dict,
     run_dir: Path,
     *,
@@ -297,28 +296,19 @@ def _download_one_job(
         entry["partial"] = is_partial
         entry["bytes_written"] = bytes_written
         return entry, False
-    except GhError as e:
-        status_code = parse_http_status(e.stderr)
-        if status_code == 404:
-            entry["error"] = f"no logs available yet (HTTP 404)"
-            # gh_api_download only deletes the .tmp file when bytes_written == 0.
-            # A 404 response may still carry a non-empty error body (e.g. an
-            # HTML page), which gets written to <dest>.tmp before gh exits
-            # non-zero. We treat 404 as "no logs yet" (log_file stays null),
-            # so any leftover .tmp would be an orphan — remove it.
-            if e.tmp_path is not None:
-                try:
-                    e.tmp_path.unlink()
-                except OSError:
-                    pass
-            return entry, False
-        # Real gh error. Manifest reflects the truncated state.
-        if e.tmp_path is not None and e.tmp_path.exists():
-            entry["log_file"] = e.tmp_path.name
-            entry["truncated"] = True
-        entry["partial"] = is_partial and entry["log_file"] is not None
+    except BrokenDownloadError as e:
+        entry["log_file"] = e.tmp_path.name
+        entry["truncated"] = True
+        entry["partial"] = is_partial
         entry["bytes_written"] = e.bytes_written
-        entry["error"] = e.stderr.strip()
+        entry["error"] = str(e)
+        return entry, True
+    except GitHubError as e:
+        if e.status == 404:
+            entry["error"] = "no logs available yet (HTTP 404)"
+            return entry, False
+        entry["bytes_written"] = 0
+        entry["error"] = str(e)
         return entry, True
 
 

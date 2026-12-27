@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import sys
 from datetime import datetime
 from typing import Any, Callable, TextIO
 
@@ -16,10 +15,8 @@ from ghci.checks import (
     fetch_workflow_tip_run,
     run_placeholder,
 )
-from ghci.clock import Clock, RealClock
 from ghci.colors import RESULT_STYLE_COLOR, Palette, _ResultStyle, ensure_palette
 from ghci.conflicts import ConflictOutcome, assess_pr, message_for, result_style_for
-from ghci.gh import gh_api_get, gh_api_graphql
 from ghci.ignore import IgnoreRule, ignore_arg, ignore_prefix, matches as ignore_matches
 from ghci.status import format_summary
 from ghci.target import (
@@ -28,14 +25,14 @@ from ghci.target import (
     ResolvedTarget,
     RunTarget,
     WorkflowTarget,
-    host_for_gh,
 )
 from ghci.watch.output import (
     format_event_line,
-    format_force_push_line,
+    format_new_push_line,
     format_pr_lag_line,
     format_pr_synced_line,
 )
+from ghci.watch.retry import DeadlineReached, Retry, Within
 from ghci.watch.state import (
     WatchState,
     initial_state,
@@ -48,41 +45,42 @@ def run_watch(
     target: ResolvedTarget,
     *,
     ignore_rules: list[IgnoreRule],
-    interval: float,
-    timeout: float,
     stalled_timeout: float,
-    clock: Clock | None = None,
-    stderr: TextIO | None = None,
-    gh_get: Callable[..., Any] = gh_api_get,
-    gh_graphql_fn: Callable[..., dict] = gh_api_graphql,
-    palette: Palette | None = None,
+    retry: Retry,
+    gh_get: Callable[..., Any],
+    gh_graphql_fn: Callable[..., dict],
 ) -> tuple[int, str]:
     """Run the watch poll loop. Returns (exit_code, summary_text).
 
-    Events stream to `stderr`. The summary should be printed to stdout by the caller.
+    Events stream to `retry.stderr`. The summary should be printed to stdout by the caller.
+    Raises DeadlineReached if GitHub never answered.
     """
-    clk = clock or RealClock()
-    err = stderr or sys.stderr
-    p = ensure_palette(palette)
-    host = host_for_gh(target)
+    err = retry.stderr
+    p = retry.palette
+    host = target.host
 
-    # Pre-loop conflict check.
-    pr_meta: dict | None = None
-    if isinstance(target, PrTarget):
-        pr_meta = fetch_pr_meta(
-            target.owner, target.repo, target.pr_number,
-            host=host, gh_get=gh_get,
-        )
-        if assess_pr(pr_meta) == ConflictOutcome.CLOSED:
-            return 4, _conflict_summary(ConflictOutcome.CLOSED, target.pr_number, palette=p)
+    def poll(within: Within) -> tuple[dict | None, list[CheckItem], dict | None]:
+        """(pr_meta, items, meta); a closed PR's checks are not fetched."""
+        pr_meta = None
+        if isinstance(target, PrTarget):
+            pr_meta = fetch_pr_meta(
+                target.owner, target.repo, target.pr_number,
+                host=host, gh_get=within(gh_get),
+            )
+            if assess_pr(pr_meta) == ConflictOutcome.CLOSED:
+                return pr_meta, [], None
+        items, meta = _fetch_items(target, gh_get=within(gh_get), gh_graphql_fn=within(gh_graphql_fn), host=host)
+        return pr_meta, items, meta
 
-    # Initial item fetch + resolution line.
-    items, meta = _fetch_items(target, gh_get=gh_get, gh_graphql_fn=gh_graphql_fn, host=host)
+    pr_meta, items, meta = retry.call(poll)
+    if pr_meta is not None and assess_pr(pr_meta) == ConflictOutcome.CLOSED:
+        return 4, _conflict_summary(ConflictOutcome.CLOSED, target.pr_number, palette=p)
+
     head_sha = meta.get("headRefOid") if meta else None
     # If the GraphQL rollup didn't surface a head SHA (e.g. the PR has no
     # commits visible via that query, or a fixture inconsistency), fall back
     # to the REST head.sha — it's always present for an open PR. Seeding
-    # state.head_sha from REST avoids emitting a spurious force-push event
+    # state.head_sha from REST avoids emitting a spurious push event
     # on the first tick where GraphQL recovers a non-null headRefOid.
     if head_sha is None and pr_meta is not None:
         rest_head = pr_meta.get("head") or {}
@@ -108,17 +106,16 @@ def run_watch(
         _print_lag(lagging, palette=p, err=err)
     state = initial_state(items, head_sha=head_sha if lagging is None else None)
 
-    start_time = clk.now()
     # Anchors the no-checks-registered wait. Run and job targets already
     # exist, so nothing registers late.
-    head_since = start_time
+    head_since = retry.watched_time()
     registers_late = isinstance(target, (PrTarget, WorkflowTarget))
 
     # Initial-snapshot exit conditions (no stalled detection on first snapshot —
     # there's no prior tick to compare against).
     if not holding:
         decision = _evaluate_exit(
-            state, ignore_rules=ignore_rules, now=clk.now(),
+            state, ignore_rules=ignore_rules, now=head_since,
             stalled_timeout=None,
             awaiting_checks_since=head_since if registers_late else None,
             palette=p,
@@ -127,19 +124,15 @@ def run_watch(
             return decision
 
     while True:
-        clk.sleep(interval)
+        retry.wait()
 
-        # Re-check PR conflicts.
-        if isinstance(target, PrTarget):
-            pr_meta = fetch_pr_meta(
-                target.owner, target.repo, target.pr_number,
-                host=host, gh_get=gh_get,
-            )
-            if assess_pr(pr_meta) == ConflictOutcome.CLOSED:
-                return 4, _conflict_summary(ConflictOutcome.CLOSED, target.pr_number, palette=p)
+        try:
+            pr_meta, items, meta = retry.call(poll)
+        except DeadlineReached:
+            return timeout_summary(state, ignore_rules, palette=p)
+        if pr_meta is not None and assess_pr(pr_meta) == ConflictOutcome.CLOSED:
+            return 4, _conflict_summary(ConflictOutcome.CLOSED, target.pr_number, palette=p)
 
-        # Refetch.
-        items, meta = _fetch_items(target, gh_get=gh_get, gh_graphql_fn=gh_graphql_fn, host=host)
         new_head_sha = meta.get("headRefOid") if meta else None
 
         # A transient null head SHA proves nothing, so judge by the last known one.
@@ -149,8 +142,8 @@ def run_watch(
                 lagging = lag
                 _print_lag(lagging, palette=p, err=err)
                 state = initial_state([])
-            if timeout > 0 and (clk.now() - start_time) > timeout:
-                return _timeout_summary(state, ignore_rules, palette=p)
+            if retry.expired():
+                return timeout_summary(state, ignore_rules, palette=p)
             continue
 
         if pr_meta is not None:
@@ -158,42 +151,46 @@ def run_watch(
             if isinstance(conflict, ConflictOutcome):
                 return 4, _conflict_summary(conflict, target.pr_number, palette=p)
             if conflict == _HOLD:
-                if timeout > 0 and (clk.now() - start_time) > timeout:
-                    return _timeout_summary(state, ignore_rules, palette=p)
+                if retry.expired():
+                    return timeout_summary(state, ignore_rules, palette=p)
                 continue
 
-        now = clk.now()
-        state, events, force_pushed = update_state(
+        now = retry.watched_time()
+        state, events, head_changed = update_state(
             state, items, now=now, new_head_sha=new_head_sha,
             ignore_rules=ignore_rules,
         )
 
         when = datetime.now()
-        if force_pushed:
+        if head_changed:
             head_since = now
-            fmt = format_pr_synced_line if lagging is not None else format_force_push_line
+            fmt = format_pr_synced_line if lagging is not None else format_new_push_line
             lagging = None
             print(fmt(when=when, new_sha=new_head_sha or "?", palette=p), file=err, flush=True)
-            # Skip exit-condition eval on force-push tick. Just check timeout.
-            if timeout > 0 and (clk.now() - start_time) > timeout:
-                return _timeout_summary(state, ignore_rules, palette=p)
-            continue
+            if not retry.expired():
+                continue
+            # No later poll will judge this head. As on the first snapshot, nothing can have stalled yet.
+            decision = _evaluate_exit(
+                state, ignore_rules=ignore_rules, now=now,
+                stalled_timeout=None,
+                awaiting_checks_since=head_since if registers_late else None,
+                palette=p,
+            )
+            return decision or timeout_summary(state, ignore_rules, palette=p)
 
         for evt in events:
             print(format_event_line(evt, when=when, palette=p), file=err, flush=True)
 
-        # Timeout takes priority over normal exit conditions.
-        if timeout > 0 and (clk.now() - start_time) > timeout:
-            return _timeout_summary(state, ignore_rules, palette=p)
-
         decision = _evaluate_exit(
-            state, ignore_rules=ignore_rules, now=clk.now(),
+            state, ignore_rules=ignore_rules, now=now,
             stalled_timeout=stalled_timeout,
             awaiting_checks_since=head_since if registers_late else None,
             palette=p,
         )
         if decision is not None:
             return decision
+        if retry.expired():
+            return timeout_summary(state, ignore_rules, palette=p)
 
 
 # Helpers =====
@@ -257,7 +254,7 @@ def _resolution_line(
     ignore_rules: list[IgnoreRule] | None = None,
 ) -> str:
     if isinstance(target, PrTarget):
-        # Prefer the plan-spec format: include a workflow run id and its
+        # Include a workflow run id and its
         # status if any non-ignored Actions checks have been surfaced.
         run_info = _first_actions_run_info(items or [], ignore_rules or [])
         if run_info is not None:
@@ -288,7 +285,7 @@ def _first_actions_run_info(
 ) -> tuple[int, str] | None:
     """Return (run_id, human-status) for the first non-ignored Actions run, or None.
 
-    Used to compose the PR-target resolution line per plan §watch step 1.
+    Used to compose the PR-target resolution line.
 
     The status is aggregated across *all* non-ignored Actions items that share
     the chosen run_id, so a multi-job run with mixed statuses correctly
@@ -345,7 +342,7 @@ def _aggregate_run_status(statuses: list[str]) -> str:
 def _humanize_status(status: str) -> str:
     """Translate a status string to a short, human phrase.
 
-    Per the plan example ("Watching run 1234567 (in progress) ..."), the
+    In "Watching run 1234567 (in progress) ...", the
     parenthesized value is the workflow run's *status* (queued / in_progress
     / completed), not its terminal conclusion. Underscores → spaces.
     """
@@ -358,7 +355,7 @@ def _fetch_items(
     *,
     gh_get: Callable[..., Any],
     gh_graphql_fn: Callable[..., dict],
-    host: str | None,
+    host: str,
 ) -> tuple[list[CheckItem], dict | None]:
     if isinstance(target, PrTarget):
         items, meta = fetch_pr_checks(
@@ -424,7 +421,7 @@ def _evaluate_exit(
             f'To continue watching despite this failure: '
             f'gh-ci watch <target> --ignore {ignore_arg(first)}'
         )
-        # S5: surface still-in-flight non-ignored jobs when bailing on red so
+        # Surface still-in-flight non-ignored jobs when bailing on red so
         # the agent knows what was running when we exited.
         return 3, format_summary(
             items, ignored, result_line=result_line,
@@ -439,14 +436,11 @@ def _evaluate_exit(
             ignore_rules=ignore_rules,
         )
         if stalled:
-            # S2: use the plan's exact wording — quote the name and end with
-            # a period — and split it onto its own line.
             result_line = (
                 f'Result: required check stalled\n'
                 f'Required check "{stalled[0].name}" still unreported after '
                 f'{stalled_timeout:.0f}s with no CI progress — likely misconfigured.'
             )
-            # S5: include still-in-flight non-ignored jobs.
             return 5, format_summary(
                 items, ignored, result_line=result_line,
                 stalled_items=stalled, in_flight_label="In progress",
@@ -482,14 +476,14 @@ def _evaluate_exit(
     return None
 
 
-def _timeout_summary(
-    state: WatchState,
+def timeout_summary(
+    state: WatchState | None,
     ignore_rules: list[IgnoreRule],
     *,
     palette: Palette | None = None,
 ) -> tuple[int, str]:
     p = ensure_palette(palette)
-    items = list(state.items_by_key.values())
+    items = list(state.items_by_key.values()) if state is not None else []
     ignored = [it for it in items if ignore_matches(it, ignore_rules)]
     result_line = "Result: timeout reached while watching"
     return 7, format_summary(

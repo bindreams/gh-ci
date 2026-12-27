@@ -138,6 +138,11 @@ def test_workflow_url_with_complex_query():
 # GHES host =====
 
 
+def test_www_is_the_host_gh_keeps_the_login_for():
+    t = resolve_target("https://www.github.com/foo/bar/pull/1", gh_get=None)
+    assert t.host == "github.com"
+
+
 def test_ghes_host_is_preserved():
     t = resolve_target(
         "https://github.example.com/foo/bar/pull/123", gh_get=_fake_gh_get()

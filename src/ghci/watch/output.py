@@ -64,7 +64,7 @@ def format_event_line(
     return f'{ts}  Job "{event.name}" {event.kind}'
 
 
-def format_force_push_line(
+def format_new_push_line(
     *,
     when: datetime,
     new_sha: str,
@@ -73,8 +73,22 @@ def format_force_push_line(
     p = ensure_palette(palette)
     ts = p.style(_fmt_time(when), dim=True)
     short = new_sha[:7] if new_sha else "?"
-    phrase = p.style("Force-push detected", color="yellow")
+    phrase = p.style("New push", color="yellow")
     return f"{ts}  {phrase} — now watching SHA {short}"
+
+
+def format_retry_line(
+    *,
+    when: datetime,
+    error: str,
+    retry_in: float | None,
+    palette: Palette | None = None,
+) -> str:
+    p = ensure_palette(palette)
+    ts = p.style(_fmt_time(when), dim=True)
+    phrase = p.style("GitHub did not answer", color="yellow")
+    then = "giving up" if retry_in is None else f"retrying in {retry_in:.0f}s"
+    return f"{ts}  {phrase} — {error}; {then}"
 
 
 def format_pr_lag_line(

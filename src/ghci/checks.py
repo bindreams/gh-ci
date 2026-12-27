@@ -5,7 +5,7 @@ from enum import Enum
 from typing import Any, Callable, Literal
 from urllib.parse import quote
 
-from ghci.gh import GhError, gh_api_get, gh_api_graphql, parse_http_status
+from ghci.github import GitHubError
 
 
 CheckKind = Literal["actions", "check_run", "status_context"]
@@ -116,8 +116,8 @@ def fetch_pr_checks(
     repo: str,
     pr_number: int,
     *,
-    host: str | None = None,
-    gh_graphql_fn: Callable[..., dict] = gh_api_graphql,
+    host: str = "github.com",
+    gh_graphql_fn: Callable[..., dict],
 ) -> tuple[list[CheckItem], dict[str, Any]]:
     """Fetch all CheckItems for a PR via paginated GraphQL.
 
@@ -197,7 +197,7 @@ def _synthesize_suite_placeholders(suite_nodes: list[dict]) -> list[CheckItem]:
 
     * non-terminal suite (queued / in_progress) with no check runs -> an
       in-flight placeholder, forcing "still in progress" instead of a false
-      green (the hole#440 bug);
+      green;
     * terminal suite whose conclusion is a failure with no check runs -> a red
       placeholder, so a startup-failed workflow can't hide behind a green
       sibling.
@@ -341,8 +341,8 @@ def fetch_pr_meta(
     repo: str,
     pr_number: int,
     *,
-    host: str | None = None,
-    gh_get: Callable[..., Any] = gh_api_get,
+    host: str = "github.com",
+    gh_get: Callable[..., Any],
 ) -> dict:
     """Fetch /pulls/N via REST. Returns the dict (state/mergeable/mergeable_state/head)."""
     return gh_get(f"/repos/{owner}/{repo}/pulls/{pr_number}", host=host)
@@ -353,8 +353,8 @@ def fetch_run(
     repo: str,
     run_id: int,
     *,
-    host: str | None = None,
-    gh_get: Callable[..., Any] = gh_api_get,
+    host: str = "github.com",
+    gh_get: Callable[..., Any],
 ) -> dict:
     return gh_get(f"/repos/{owner}/{repo}/actions/runs/{run_id}", host=host)
 
@@ -365,11 +365,11 @@ def fetch_run_jobs(
     run_id: int,
     *,
     workflow_name: str | None,
-    host: str | None = None,
-    gh_get: Callable[..., Any] = gh_api_get,
+    host: str = "github.com",
+    gh_get: Callable[..., Any],
 ) -> list[CheckItem]:
     data = gh_get(
-        f"/repos/{owner}/{repo}/actions/runs/{run_id}/jobs",
+        f"/repos/{owner}/{repo}/actions/runs/{run_id}/jobs?per_page=100",
         host=host,
         paginate=True,
     )
@@ -408,8 +408,8 @@ def fetch_job(
     job_id: int,
     *,
     workflow_name: str | None,
-    host: str | None = None,
-    gh_get: Callable[..., Any] = gh_api_get,
+    host: str = "github.com",
+    gh_get: Callable[..., Any],
 ) -> CheckItem:
     data = gh_get(f"/repos/{owner}/{repo}/actions/jobs/{job_id}", host=host)
     return _job_dict_to_check_item(data, workflow_name=workflow_name)
@@ -422,8 +422,8 @@ def fetch_workflow_run_for_sha(
     *,
     branch: str,
     head_sha: str,
-    host: str | None = None,
-    gh_get: Callable[..., Any] = gh_api_get,
+    host: str = "github.com",
+    gh_get: Callable[..., Any],
 ) -> dict | None:
     """Newest run of the workflow for `branch` at `head_sha` in this repo, or None.
 
@@ -448,16 +448,16 @@ def fetch_branch_tip(
     repo: str,
     branch: str,
     *,
-    host: str | None = None,
-    gh_get: Callable[..., Any] = gh_api_get,
+    host: str = "github.com",
+    gh_get: Callable[..., Any],
 ) -> str:
     """Current commit of `branch`. Raises EmptyTargetError if the branch doesn't exist."""
     from ghci.target import EmptyTargetError
 
     try:
         data = gh_get(f"/repos/{owner}/{repo}/branches/{quote(branch)}", host=host)
-    except GhError as e:
-        if parse_http_status(e.stderr) == 404:
+    except GitHubError as e:
+        if e.status == 404:
             raise EmptyTargetError(f"Branch {branch!r} not found in {owner}/{repo}.") from e
         raise
     return data["commit"]["sha"]
@@ -469,8 +469,8 @@ def fetch_workflow_tip_run(
     workflow_path: str,
     *,
     branch: str,
-    host: str | None = None,
-    gh_get: Callable[..., Any] = gh_api_get,
+    host: str = "github.com",
+    gh_get: Callable[..., Any],
 ) -> tuple[str, dict | None]:
     """(tip, run): `branch`'s current commit in this repo, and the workflow's run
     for it (None until GitHub creates one).
@@ -491,8 +491,8 @@ def fetch_workflow_tip_run_or_raise(
     workflow_path: str,
     *,
     branch: str,
-    host: str | None = None,
-    gh_get: Callable[..., Any] = gh_api_get,
+    host: str = "github.com",
+    gh_get: Callable[..., Any],
 ) -> dict:
     """Like fetch_workflow_tip_run, but raises EmptyTargetError (CLI exit 2) if
     the tip has no run yet."""

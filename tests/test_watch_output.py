@@ -5,7 +5,7 @@ from datetime import datetime
 from ghci.checks import CheckItem
 from ghci.watch.output import (
     format_event_line,
-    format_force_push_line,
+    format_new_push_line,
 )
 from ghci.watch.state import Event
 
@@ -63,11 +63,11 @@ def test_concluded_skipped_verbatim():
     assert format_event_line(evt, when=WHEN) == '13:55:02  Job "Skip" skipped'
 
 
-def test_force_push_line():
-    line = format_force_push_line(when=WHEN, new_sha="abc1234deadbeef")
+def test_new_push_line():
+    line = format_new_push_line(when=WHEN, new_sha="abc1234deadbeef")
     # truncated SHA in the output for readability
     assert "13:55:02" in line
-    assert "Force-push detected" in line
+    assert "New push" in line
     assert "abc1234" in line
 
 
@@ -114,9 +114,9 @@ def test_timestamp_dimmed_when_palette_enabled():
     assert line.startswith("\033[2m13:55:02\033[0m")
 
 
-def test_force_push_line_phrase_yellow():
-    line = format_force_push_line(when=WHEN, new_sha="abc1234deadbeef", palette=Palette(True))
-    assert "\033[33mForce-push detected\033[0m" in line
+def test_new_push_line_phrase_yellow():
+    line = format_new_push_line(when=WHEN, new_sha="abc1234deadbeef", palette=Palette(True))
+    assert "\033[33mNew push\033[0m" in line
 
 
 def test_event_line_byte_identical_when_palette_disabled():
@@ -125,10 +125,10 @@ def test_event_line_byte_identical_when_palette_disabled():
     assert format_event_line(evt, when=WHEN, palette=Palette(False)) == '13:55:02  Job "Build" failed'
 
 
-def test_force_push_line_byte_identical_when_palette_disabled():
-    expected = "13:55:02  Force-push detected — now watching SHA abc1234"
-    assert format_force_push_line(when=WHEN, new_sha="abc1234deadbeef") == expected
-    assert format_force_push_line(when=WHEN, new_sha="abc1234deadbeef", palette=Palette(False)) == expected
+def test_new_push_line_byte_identical_when_palette_disabled():
+    expected = "13:55:02  New push — now watching SHA abc1234"
+    assert format_new_push_line(when=WHEN, new_sha="abc1234deadbeef") == expected
+    assert format_new_push_line(when=WHEN, new_sha="abc1234deadbeef", palette=Palette(False)) == expected
 
 
 def test_unknown_conclusion_word_colored_yellow_for_consistency_with_summary():

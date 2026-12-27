@@ -2,10 +2,20 @@ from __future__ import annotations
 
 import io
 
+import pytest
+
 from ghci.clock import FakeClock
+from ghci.github import GitHubError, GitHubTransientError
 from ghci.ignore import IgnoreRule
 from ghci.target import PrTarget, RunTarget, WorkflowTarget
-from ghci.watch.loop import run_watch
+from ghci.colors import Palette
+from ghci.watch import loop
+from ghci.watch.retry import DeadlineReached, Retry
+
+
+def run_watch(*, clock, interval, timeout, stderr, palette=Palette(False), gh_graphql_fn=None, **kwargs):
+    retry = Retry(clock=clock, interval=interval, timeout=timeout, stderr=stderr, palette=palette)
+    return loop.run_watch(retry=retry, gh_graphql_fn=gh_graphql_fn, **kwargs)
 
 
 # Helpers =====
@@ -297,6 +307,15 @@ def test_initial_unknown_pr_head_with_known_tip_waits(fake_gh):
     code, _, stderr, _ = _run_watch_pr(fake_gh, interval=5.0)
     assert code == 0
     assert "PR behind its branch" in stderr
+    assert "PR synced — now watching SHA new" in stderr
+    assert "New push" not in stderr
+
+
+def test_lag_line_names_both_commits(fake_gh):
+    fake_gh.set_get("/repos/o/r/pulls/1", _pr_meta())
+    _lagging_then_green_graphql(fake_gh)
+    _, _, stderr, _ = _run_watch_pr(fake_gh, interval=5.0)
+    assert "PR shows old, branch is at new" in stderr
 
 
 def test_pr_synced_then_no_checks_exits_4_after_window(fake_gh):
@@ -662,7 +681,7 @@ def test_initial_head_sha_falls_back_to_rest_when_graphql_null(fake_gh):
     # Regression: if the GraphQL rollup returns headRefOid: None on the
     # initial fetch, the loop must seed state.head_sha from the REST
     # head.sha (always present for an open PR). Otherwise a subsequent real
-    # tick with the same SHA would either be missed as a force-push or
+    # tick with the same SHA would either be missed as a push or
     # falsely flagged as one.
     rest_sha = "restsha1234567"
     fake_gh.set_get(
@@ -682,7 +701,7 @@ def test_initial_head_sha_falls_back_to_rest_when_graphql_null(fake_gh):
             head_sha=None,
         ),
         # Tick 1: GraphQL surfaces the real SHA (matches REST). Job completes
-        # green. This must NOT be reported as a force-push, because state
+        # green. This must NOT be reported as a push, because state
         # was seeded from REST at init.
         _graphql_payload(
             [_node("build", status="COMPLETED", conclusion="SUCCESS")],
@@ -691,21 +710,21 @@ def test_initial_head_sha_falls_back_to_rest_when_graphql_null(fake_gh):
     )
     code, summary, stderr, _ = _run_watch_pr(fake_gh, interval=5.0)
     assert code == 0
-    # The regression's real assertion: no spurious force-push line was
+    # The regression's real assertion: no spurious push line was
     # emitted on tick 1, because state.head_sha was seeded from REST at
     # init time. (The resolution line now leads with the workflow run id
     # per the plan, so the head SHA is not necessarily in stderr.)
-    assert "Force-push detected" not in stderr
+    assert "New push" not in stderr
 
 
-def test_force_push_event_emitted(fake_gh):
+def test_push_event_emitted(fake_gh):
     fake_gh.set_get("/repos/o/r/pulls/1", _pr_meta())
     fake_gh.queue_graphql(
         _graphql_payload(
             [_node("build", status="IN_PROGRESS", conclusion=None)],
             head_sha="oldsha1",
         ),
-        # tick 1: same job, different head_sha → force-push
+        # tick 1: same job, different head_sha → push
         _graphql_payload(
             [_node("build", status="IN_PROGRESS", conclusion=None)],
             head_sha="newsha2",
@@ -718,7 +737,8 @@ def test_force_push_event_emitted(fake_gh):
     )
     code, summary, stderr, _ = _run_watch_pr(fake_gh, interval=5.0)
     assert code == 0
-    assert "Force-push detected" in stderr
+    assert "New push — now watching SHA" in stderr
+    assert "force" not in stderr.lower()
     assert "newsha2"[:7] in stderr
 
 
@@ -1039,3 +1059,257 @@ def test_watch_resolution_line_names_placeholder_run_when_only_suite(fake_gh):
     )
     assert code == 7
     assert "Watching run 200 (queued) on PR #1 in o/r" in stderr
+
+
+# Queued required checks =====
+
+
+def test_queued_required_check_is_waited_for(fake_gh):
+    fake_gh.set_get("/repos/o/r/pulls/1", _pr_meta())
+    queued = _graphql_payload([_node("Test (macos-latest)", status="QUEUED", conclusion=None, required=True)])
+    done = _graphql_payload([_node("Test (macos-latest)", required=True)])
+    fake_gh.queue_graphql(*[queued] * 40, done)
+    code, summary, _, _ = _run_watch_pr(fake_gh, interval=10.0, stalled_timeout=60.0)
+    assert code == 0, summary
+
+
+# The deadline =====
+
+
+@pytest.mark.parametrize("conclusion, expected", [("SUCCESS", 0), ("FAILURE", 3)])
+def test_verdict_found_at_the_deadline_wins_over_timeout(fake_gh, conclusion, expected):
+    fake_gh.set_get("/repos/o/r/pulls/1", _pr_meta())
+    fake_gh.queue_graphql(
+        _graphql_payload([_node("build", status="IN_PROGRESS", conclusion=None)]),
+        _graphql_payload([_node("build", conclusion=conclusion)]),
+    )
+    code, summary, _, _ = _run_watch_pr(fake_gh, interval=10.0, timeout=5.0)
+    assert code == expected, summary
+
+
+@pytest.mark.parametrize("conclusion, expected", [("SUCCESS", 0), ("FAILURE", 3), (None, 7)])
+def test_verdict_on_a_push_seen_at_the_deadline_wins_over_timeout(fake_gh, conclusion, expected):
+    fake_gh.set_get("/repos/o/r/pulls/1", _pr_meta())
+    status = "COMPLETED" if conclusion else "IN_PROGRESS"
+    fake_gh.queue_graphql(
+        _graphql_payload([_node("build", status="IN_PROGRESS", conclusion=None)], head_sha="old1"),
+        _graphql_payload([_node("build", status=status, conclusion=conclusion)], head_sha="new2"),
+    )
+    code, summary, _, _ = _run_watch_pr(fake_gh, interval=10.0, timeout=5.0)
+    assert code == expected, summary
+
+
+def test_conflict_that_stays_held_ends_at_the_deadline(fake_gh):
+    fake_gh.set_get("/repos/o/r/pulls/1", _pr_meta(mergeable=False, mergeable_state="dirty", head_sha="other"))
+    fake_gh.queue_graphql(*[_graphql_payload([])] * 10)
+    code, _, _, clock = _run_watch_pr(fake_gh, interval=10.0, timeout=25.0)
+    assert code == 7
+    assert clock.now() == 25.0
+
+
+def test_watch_ends_at_the_deadline_not_a_poll_later(fake_gh):
+    fake_gh.set_get("/repos/o/r/pulls/1", _pr_meta())
+    fake_gh.queue_graphql(*[
+        _graphql_payload([_node("build", status="IN_PROGRESS", conclusion=None)])] * 5)
+    code, _, _, clock = _run_watch_pr(fake_gh, interval=600.0, timeout=60.0)
+    assert code == 7
+    assert clock.now() == 60.0
+
+
+# Transient errors =====
+
+
+def _failing(fn, *outcomes):
+    """fn, except that call n raises outcomes[n] when that is an exception."""
+    left = list(outcomes)
+
+    def call(*args, **kwargs):
+        outcome = left.pop(0) if left else None
+        if outcome is not None:
+            raise outcome
+        return fn(*args, **kwargs)
+    return call
+
+
+_RUNNING_RUN = {"id": 1, "name": "CI", "status": "in_progress"}
+
+
+def _watch_one_run(gh_get, *, timeout=0.0):
+    clock, err = FakeClock(), io.StringIO()
+    code, summary = run_watch(
+        target=RunTarget(owner="o", repo="r", host="github.com", run_id=1),
+        ignore_rules=[], interval=10.0, timeout=timeout, stalled_timeout=60.0,
+        clock=clock, stderr=err, gh_get=gh_get,
+    )
+    return code, summary, err.getvalue(), clock
+
+
+def test_transient_refetch_errors_do_not_end_the_watch(fake_gh):
+    fake_gh.set_get("/repos/o/r/actions/runs/1", _RUNNING_RUN)
+    fake_gh.queue_get("/repos/o/r/actions/runs/1/jobs",
+                      {"jobs": [_job("build", status="in_progress", conclusion=None)]},
+                      {"jobs": [_job("build")]})
+    lost = GitHubTransientError('Post "https://api.github.com/graphql": net/http: TLS handshake timeout')
+    code, summary, stderr, clock = _watch_one_run(_failing(fake_gh.gh_get, None, None, lost, lost, lost))
+    assert code == 0, summary
+    assert clock.now() == 40.0
+    assert stderr.count("TLS handshake timeout") == 3
+    assert "retrying in 10s" in stderr
+
+
+def test_transient_errors_are_retried_only_until_the_deadline(fake_gh):
+    fake_gh.set_get("/repos/o/r/actions/runs/1", _RUNNING_RUN)
+    fake_gh.set_get("/repos/o/r/actions/runs/1/jobs",
+                    {"jobs": [_job("build", status="in_progress", conclusion=None)]})
+    lost = GitHubTransientError("error connecting to api.github.com")
+    code, summary, _, clock = _watch_one_run(_failing(fake_gh.gh_get, None, None, *[lost] * 50), timeout=35.0)
+    assert code == 7
+    assert clock.now() == 35.0
+    assert "build" in summary
+
+
+def test_permanent_refetch_error_ends_the_watch(fake_gh):
+    fake_gh.set_get("/repos/o/r/actions/runs/1", _RUNNING_RUN)
+    fake_gh.set_get("/repos/o/r/actions/runs/1/jobs",
+                    {"jobs": [_job("build", status="in_progress", conclusion=None)]})
+    with pytest.raises(GitHubError, match="404"):
+        _watch_one_run(_failing(fake_gh.gh_get, None, None, GitHubError("Not Found (HTTP 404)", status=404)))
+
+
+def test_transient_error_of_the_first_fetch_is_retried(fake_gh):
+    fake_gh.set_get("/repos/o/r/actions/runs/1", _RUNNING_RUN)
+    fake_gh.set_get("/repos/o/r/actions/runs/1/jobs", {"jobs": [_job("build")]})
+    lost = GitHubTransientError("error connecting to api.github.com")
+    code, summary, stderr, clock = _watch_one_run(_failing(fake_gh.gh_get, lost, lost))
+    assert code == 0, summary
+    assert clock.now() == 20.0
+    assert stderr.count("retrying in 10s") == 2
+
+
+def test_github_unreachable_from_the_start_ends_at_the_deadline(fake_gh):
+    lost = GitHubTransientError("error connecting to api.github.com")
+    clock, err = FakeClock(), io.StringIO()
+    with pytest.raises(DeadlineReached):
+        run_watch(
+            target=RunTarget(owner="o", repo="r", host="github.com", run_id=1),
+            ignore_rules=[], interval=10.0, timeout=35.0, stalled_timeout=60.0,
+            clock=clock, stderr=err, gh_get=_failing(fake_gh.gh_get, *[lost] * 50),
+        )
+    assert clock.now() == 35.0
+    assert err.getvalue().count("error connecting to api.github.com") == 5  # at 0, 10, 20, 30 and 35
+    assert "giving up" in err.getvalue().splitlines()[-1]
+
+
+@pytest.mark.parametrize("timeout, ends_at", [(35.0, 35.0), (5.0, 10.0)])
+def test_calls_that_hang_do_not_outlast_the_deadline(timeout, ends_at):
+    # Every try may use the time left, and never less than 10s, so that the last one can succeed.
+    clock, err = FakeClock(), io.StringIO()
+
+    def hangs(path, *, time_limit, **kwargs):
+        clock.advance(min(time_limit, 60.0))
+        raise GitHubTransientError("no answer from gh")
+
+    with pytest.raises(DeadlineReached):
+        run_watch(
+            target=RunTarget(owner="o", repo="r", host="github.com", run_id=1),
+            ignore_rules=[], interval=10.0, timeout=timeout, stalled_timeout=60.0,
+            clock=clock, stderr=err, gh_get=hangs,
+        )
+    assert clock.now() == ends_at
+    assert "no answer from gh" in err.getvalue()
+
+
+@pytest.mark.parametrize("nodes, code_without_progress", [
+    ([], 4),
+    ([_status_context("ci/external")], 5),
+])
+def test_time_without_an_answer_does_not_count_as_time_without_progress(fake_gh, nodes, code_without_progress):
+    fake_gh.set_get("/repos/o/r/pulls/1", _pr_meta())
+    clock = FakeClock()
+    calls = 0
+
+    def gh_get(path, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 3:  # the second refetch hangs until its time limit
+            clock.advance(60.0)
+            raise GitHubTransientError("no answer from gh within 60s")
+        return fake_gh.gh_get(path, **kwargs)
+
+    fake_gh.queue_graphql(*[_graphql_payload(nodes)] * 40)
+    code, summary = run_watch(
+        target=PrTarget(owner="o", repo="r", host="github.com", pr_number=1),
+        ignore_rules=[], interval=10.0, timeout=0.0, stalled_timeout=60.0,
+        clock=clock, stderr=io.StringIO(), gh_get=gh_get, gh_graphql_fn=fake_gh.gh_graphql,
+    )
+    assert code == code_without_progress, summary
+    # More than 60s of answers, besides the 70s from the hung call to the next answer.
+    assert clock.now() > 130.0
+
+
+def test_hanging_graphql_call_does_not_outlast_the_deadline(fake_gh):
+    fake_gh.set_get("/repos/o/r/pulls/1", _pr_meta())
+    clock = FakeClock()
+
+    def hangs(query, *, time_limit, **kwargs):
+        clock.advance(min(time_limit, 60.0))
+        raise GitHubTransientError("no answer")
+
+    with pytest.raises(DeadlineReached):
+        run_watch(
+            target=PrTarget(owner="o", repo="r", host="github.com", pr_number=1),
+            ignore_rules=[], interval=10.0, timeout=35.0, stalled_timeout=60.0,
+            clock=clock, stderr=io.StringIO(), gh_get=fake_gh.gh_get, gh_graphql_fn=hangs,
+        )
+    assert clock.now() == 35.0
+
+
+def test_poll_out_of_time_sends_no_further_request(fake_gh):
+    fake_gh.set_get("/repos/o/r/pulls/1", _pr_meta())
+    clock, err = FakeClock(), io.StringIO()
+
+    def slow_get(path, *, time_limit, **kwargs):
+        clock.advance(time_limit)
+        return fake_gh.gh_get(path, **kwargs)
+
+    with pytest.raises(DeadlineReached):
+        run_watch(
+            target=PrTarget(owner="o", repo="r", host="github.com", pr_number=1),
+            ignore_rules=[], interval=10.0, timeout=35.0, stalled_timeout=60.0,
+            clock=clock, stderr=err, gh_get=slow_get, gh_graphql_fn=fake_gh.gh_graphql,
+        )
+    assert fake_gh.graphql_calls == []
+    assert "used up its time" in err.getvalue()
+
+
+def test_slow_answers_do_not_delay_the_stall_verdict(fake_gh):
+    fake_gh.set_get("/repos/o/r/pulls/1", _pr_meta())
+    fake_gh.queue_graphql(*[_graphql_payload([_status_context("ci/external")])] * 40)
+    clock = FakeClock()
+
+    def slow_get(path, **kwargs):
+        clock.advance(20.0)
+        return fake_gh.gh_get(path, **kwargs)
+
+    code, _ = run_watch(
+        target=PrTarget(owner="o", repo="r", host="github.com", pr_number=1),
+        ignore_rules=[], interval=10.0, timeout=0.0, stalled_timeout=60.0,
+        clock=clock, stderr=io.StringIO(), gh_get=slow_get, gh_graphql_fn=fake_gh.gh_graphql,
+    )
+    assert code == 5
+    # The first snapshot ends at 20; polls end every 30s after it. The timer starts at 50 and passes 60s at 140.
+    assert clock.now() == 140.0
+
+
+def test_run_with_only_ignored_jobs_ends_at_once(fake_gh):
+    # Unlike a PR's, a run's jobs cannot register late.
+    fake_gh.set_get("/repos/o/r/actions/runs/1", {"id": 1, "name": "CI", "status": "in_progress"})
+    fake_gh.set_get("/repos/o/r/actions/runs/1/jobs",
+                    {"jobs": [{"id": 1, "name": "build", "status": "in_progress", "conclusion": None}]})
+    clock = FakeClock()
+    code, _ = run_watch(
+        target=RunTarget(owner="o", repo="r", host="github.com", run_id=1),
+        ignore_rules=[IgnoreRule("job", "build")], interval=10.0, timeout=0.0, stalled_timeout=60.0,
+        clock=clock, stderr=io.StringIO(), gh_get=fake_gh.gh_get,
+    )
+    assert (code, clock.now()) == (4, 0.0)
