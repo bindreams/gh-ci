@@ -182,7 +182,7 @@ def test_empty_groups_are_omitted():
     assert "Cancelled:" not in summary
 
 
-# format_summary unit tests for stalled/in-flight dedup (S5 follow-up) =====
+# format_summary unit tests for stalled/in-flight dedup =====
 
 
 def test_format_summary_dedupes_stalled_from_in_flight_by_full_key():
@@ -227,7 +227,7 @@ def test_format_summary_unknown_group_catches_unrecognized_conclusion():
 
 
 def test_format_summary_unknown_ignored_group_appears():
-    # Coverage for the S6 ignored variant: an ignored item with status=
+    # An ignored item with status=
     # completed and conclusion=None should appear under
     # "Unknown (ignored by --ignore)".
     ignored = CheckItem(
@@ -445,7 +445,7 @@ def _placeholder(name="CI", *, status="queued", workflow_name="CI"):
 
 
 def test_pending_suite_forces_in_progress_not_green():
-    # hole#440 reproduction: one fast check passed, CI workflow still queued
+    # One fast check passed, CI workflow still queued
     # with no jobs. Must be "still in progress" (exit 7), never green.
     items = [_item("Validate PR title", workflow_name="Semantic PR Title"),
              _placeholder("CI")]

@@ -13,7 +13,7 @@ from ghci.target import (
 
 
 def _fake_gh_get(default_branch: str = "main"):
-    """A fake gh_api_get that returns {default_branch: ...} for repo lookups."""
+    """A fake GitHub.get that returns {default_branch: ...} for repo lookups."""
 
     def _get(path: str, *, host: str | None = None, paginate: bool = False):
         assert path.startswith("/repos/")
@@ -136,6 +136,11 @@ def test_workflow_url_with_complex_query():
 
 
 # GHES host =====
+
+
+def test_www_is_the_host_gh_keeps_the_login_for():
+    t = resolve_target("https://www.github.com/foo/bar/pull/1", gh_get=None)
+    assert t.host == "github.com"
 
 
 def test_ghes_host_is_preserved():

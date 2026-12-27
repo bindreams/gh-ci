@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import argparse
+import io
+import math
 import sys
+import traceback
 from enum import IntEnum
 from pathlib import Path
 from typing import Any, Callable, TextIO
@@ -10,14 +13,13 @@ import pytimeparse2
 
 from ghci.clock import Clock, RealClock
 from ghci.colors import Palette, decide_color
-from ghci.gh import GhError, gh_api_download, gh_api_get, gh_api_graphql
+from ghci.github import GitHub, GitHubError
 from ghci.ignore import IgnoreParseError, IgnoreRule, parse_ignore
 from ghci.logs import run_logs
 from ghci.status import evaluate_snapshot
 from ghci.target import (
     EmptyTargetError,
     TargetParseError,
-    host_for_gh,
     resolve_target,
 )
 
@@ -42,7 +44,7 @@ _EXIT_CODE_HELP = (
     "  3   CI failed — one or more non-ignored checks are red\n"
     "  4   PR conflict, closed PR, behind base, or no productive CI ran\n"
     "  5   required check stalled (watch only)\n"
-    "  6   gh subprocess error (non-zero exit, missing binary, auth, network)\n"
+    "  6   GitHub request failed (network, login, HTTP error), or gh is missing\n"
     "  7   watch: --timeout reached; status: still in progress\n"
     "  130 Ctrl-C / SIGINT\n"
 )
@@ -58,11 +60,11 @@ def main(
     stderr: TextIO | None = None,
     clock: Clock | None = None,
 ) -> int:
-    gh_get = gh_get or gh_api_get
-    gh_graphql_fn = gh_graphql_fn or gh_api_graphql
-    gh_download_fn = gh_download_fn or gh_api_download
     out = stdout or sys.stdout
     err = stderr or sys.stderr
+    if isinstance(out, io.TextIOWrapper):
+        # A Windows pipe has a legacy encoding that lacks most characters a job name may hold.
+        out.reconfigure(errors="backslashreplace")
     clk = clock or RealClock()
 
     parser = _build_parser()
@@ -70,9 +72,7 @@ def main(
         args = parser.parse_args(argv)
     except SystemExit as e:
         # argparse exits 2 on bad args, 0 on --help. Preserve.
-        # NB: argparse-generated error/help messages are NOT colored — the
-        # SystemExit fires before we can build a palette. Documented as a
-        # known limitation.
+        # Its messages are not colored: there is no palette yet.
         return int(e.code) if e.code is not None else int(ExitCode.OK)
 
     palette = Palette(decide_color(args.color, stderr=err))
@@ -82,15 +82,24 @@ def main(
         return int(ExitCode.OK)
 
     try:
+        github = GitHub()
+        gh_get = gh_get or github.get
+        gh_graphql_fn = gh_graphql_fn or github.graphql
+        gh_download_fn = gh_download_fn or github.download
         if args.subcommand == "status":
             return _do_status(args, gh_get=gh_get, gh_graphql_fn=gh_graphql_fn,
                               out=out, err=err, palette=palette)
         if args.subcommand == "watch":
-            # Late import to avoid pulling watch deps when not needed.
-            from ghci.watch.loop import run_watch
-            return _do_watch(args, gh_get=gh_get, gh_graphql_fn=gh_graphql_fn,
-                             out=out, err=err, clock=clk, run_watch_fn=run_watch,
-                             palette=palette)
+            from ghci.watch.loop import run_watch, timeout_summary
+            from ghci.watch.retry import DeadlineReached
+            try:
+                return _do_watch(args, gh_get=gh_get, gh_graphql_fn=gh_graphql_fn,
+                                 out=out, err=err, clock=clk, run_watch_fn=run_watch,
+                                 palette=palette)
+            except DeadlineReached:
+                code, summary = timeout_summary(None, [], palette=palette)
+                print(summary, file=out)
+                return code
         if args.subcommand == "logs":
             return _do_logs(args, gh_get=gh_get, gh_graphql_fn=gh_graphql_fn,
                             gh_download_fn=gh_download_fn, err=err, palette=palette)
@@ -100,17 +109,14 @@ def main(
     except EmptyTargetError as e:
         print(palette.style(str(e), color="red"), file=err)
         return int(ExitCode.BAD_ARGS)
-    except FileNotFoundError as e:
-        print(palette.style(f"gh: not found ({e})", color="red"), file=err)
-        return int(ExitCode.GH_ERROR)
-    except GhError as e:
-        print(palette.style(f"gh: {e.stderr.strip()}", color="red"), file=err)
+    except GitHubError as e:
+        print(palette.style(f"GitHub: {e}", color="red"), file=err)
         return int(ExitCode.GH_ERROR)
     except Exception as e:
-        # Catch-all for unexpected errors (OSError, etc.). Print a clean,
-        # one-line message — no traceback — and exit 1. KeyboardInterrupt
-        # inherits from BaseException (not Exception), so it stays handled
-        # above and won't be swallowed here.
+        # An OSError (disk full, no permission) is about the machine. Anything
+        # else is a defect in gh-ci, and its report needs the traceback.
+        if not isinstance(e, OSError):
+            traceback.print_exc(file=err)
         print(palette.style(f"gh-ci: unexpected error: {e}", color="red"), file=err)
         return int(ExitCode.UNEXPECTED)
 
@@ -130,8 +136,7 @@ def _do_status(args, *, gh_get, gh_graphql_fn, out, err, palette: Palette) -> in
     if isinstance(rules, int):
         return rules
 
-    host = host_for_gh(target)
-    from ghci.checks import fetch_pr_meta, fetch_pr_checks
+    host = target.host
     from ghci.target import PrTarget
 
     items, pr_meta_rest = _fetch_for_status(target, host, gh_get, gh_graphql_fn)
@@ -145,10 +150,8 @@ def _do_status(args, *, gh_get, gh_graphql_fn, out, err, palette: Palette) -> in
 
 
 def _do_watch(args, *, gh_get, gh_graphql_fn, out, err, clock, run_watch_fn, palette: Palette) -> int:
-    target_result = _resolve_or_exit_2(args.target, gh_get=gh_get, err=err, palette=palette)
-    if isinstance(target_result, int):
-        return target_result
-    target = target_result
+    """Raises DeadlineReached if GitHub never answered."""
+    from ghci.watch.retry import Retry
 
     rules = _parse_rules_or_exit_2(args.ignore, err=err, palette=palette)
     if isinstance(rules, int):
@@ -159,17 +162,19 @@ def _do_watch(args, *, gh_get, gh_graphql_fn, out, err, clock, run_watch_fn, pal
         return durations
     interval, timeout, stalled_timeout = durations
 
+    retry = Retry(clock=clock, interval=interval, timeout=timeout, stderr=err, palette=palette)
+    target = retry.call(
+        lambda within: _resolve_or_exit_2(args.target, gh_get=within(gh_get), err=err, palette=palette))
+    if isinstance(target, int):
+        return target
+
     code, summary = run_watch_fn(
         target=target,
         ignore_rules=rules,
-        interval=interval,
-        timeout=timeout,
         stalled_timeout=stalled_timeout,
-        clock=clock,
-        stderr=err,
+        retry=retry,
         gh_get=gh_get,
         gh_graphql_fn=gh_graphql_fn,
-        palette=palette,
     )
     print(summary, file=out)
     return code
@@ -265,6 +270,8 @@ def _parse_rules_or_exit_2(values, *, err, palette: Palette):
 def _parse_durations_or_exit_2(args, *, err, palette: Palette):
     try:
         interval = _parse_duration("--interval", args.interval)
+        if interval == 0:
+            raise _BadDuration(f"--interval: {args.interval!r} is no time between polls.")
         timeout = _parse_duration("--timeout", args.timeout)
         stalled = _parse_duration("--stalled-timeout", args.stalled_timeout)
     except _BadDuration as e:
@@ -291,6 +298,8 @@ def _parse_duration(flag: str, value: str) -> float:
                 f"{flag}: invalid duration {value!r}. "
                 f"Expected forms: 30s, 5m, 1.5h, 2h30m."
             )
+    if not math.isfinite(seconds) or seconds < 0:
+        raise _BadDuration(f"{flag}: {value!r} is not a length of time.")
     return float(seconds)
 
 
@@ -302,7 +311,7 @@ def _build_parser() -> argparse.ArgumentParser:
         prog="gh-ci",
         description=(
             "A CLI tool to make agents (and humans) better at watching "
-            "GitHub CI. Wraps `gh` with sensible defaults: detects PR "
+            "GitHub CI: detects PR "
             "conflicts up front, exits on first red, fetches in-progress "
             "logs, and accepts any GitHub URL as a target."
         ),

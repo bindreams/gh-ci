@@ -1,10 +1,10 @@
 from __future__ import annotations
 
+import pytest
+
 from ghci.checks import CheckItem
 from ghci.ignore import IgnoreRule
 from ghci.watch.state import (
-    NOT_STARTED_STATUSES,
-    Event,
     WatchState,
     initial_state,
     stalled_required_keys,
@@ -33,11 +33,11 @@ def test_initial_state_emits_no_events():
 def test_update_emits_started_when_transitioning_to_in_progress():
     state = initial_state([_item("a", status="queued")])
     new_items = [_item("a", status="in_progress")]
-    state2, events, force_push = update_state(state, new_items, now=10.0)
+    state2, events, head_changed = update_state(state, new_items, now=10.0)
     assert len(events) == 1
     assert events[0].kind == "started"
     assert events[0].name == "a"
-    assert force_push is False
+    assert head_changed is False
 
 
 def test_update_emits_concluded_with_verbatim_conclusion():
@@ -80,45 +80,44 @@ def test_update_emits_concluded_for_item_that_appears_already_completed():
     assert events[0].conclusion == "failure"
 
 
-# Force-push handling =====
+# Push handling =====
 
 
-def test_force_push_detected_when_head_sha_changes():
+def test_push_detected_when_head_sha_changes():
     state = initial_state([_item("a", status="in_progress")], head_sha="sha1")
     new = [_item("a", status="completed", conclusion="success")]
-    new_state, events, force_push = update_state(state, new, now=10.0, new_head_sha="sha2")
-    assert force_push is True
-    # No state-change events emitted on the force-push tick — baseline is reset.
+    new_state, events, head_changed = update_state(state, new, now=10.0, new_head_sha="sha2")
+    assert head_changed is True
+    # No state-change events emitted on the push tick — baseline is reset.
     assert events == []
     assert new_state.head_sha == "sha2"
 
 
-def test_force_push_resets_stalled_timers():
+def test_push_resets_stalled_timers():
     items = [_item("a", status="expected", required=True, kind="status_context")]
     state = initial_state(items, head_sha="sha1")
     state, _, _ = update_state(state, items, now=0.0)
     # Confirm timer started.
     assert stalled_required_keys(state, now=70.0, stalled_timeout=60.0,
                                  ignore_rules=[])
-    # Force-push: timers reset; check appears in same not-started state.
-    state, _, force_push = update_state(state, items, now=70.0, new_head_sha="sha2")
-    assert force_push is True
-    # Immediately after force-push, no stall yet.
+    # A push resets the timers, though the check is still unreported.
+    state, _, head_changed = update_state(state, items, now=70.0, new_head_sha="sha2")
+    assert head_changed is True
     assert not stalled_required_keys(state, now=70.0, stalled_timeout=60.0,
                                      ignore_rules=[])
 
 
-def test_force_push_anchors_quiescence_baseline_at_push_instant():
-    # The force-push tick anchors the run-quiescence baseline at the push
+def test_push_anchors_quiescence_baseline_at_push_instant():
+    # The push tick anchors the run-quiescence baseline at the push
     # instant, so a check still `expected` on the new SHA stalls at
     # push_time + timeout — without needing a further poll to seed the
-    # baseline. (Pins the force-push `last_active` reset.)
+    # baseline.
     item = _item("ci", kind="status_context", status="expected", required=True,
                  workflow_name=None)
     state = initial_state([item], head_sha="sha1")
     state, _, _ = update_state(state, [item], now=0.0)
-    state, _, force_push = update_state(state, [item], now=100.0, new_head_sha="sha2")
-    assert force_push is True
+    state, _, head_changed = update_state(state, [item], now=100.0, new_head_sha="sha2")
+    assert head_changed is True
     assert state.last_active == 100.0
     # At the boundary: not yet stalled.
     assert not stalled_required_keys(state, now=160.0, stalled_timeout=60.0,
@@ -128,47 +127,47 @@ def test_force_push_anchors_quiescence_baseline_at_push_instant():
                                  ignore_rules=[])
 
 
-def test_no_force_push_when_head_sha_unchanged():
+def test_no_push_when_head_sha_unchanged():
     state = initial_state([_item("a", status="queued")], head_sha="sha1")
-    _, _, force_push = update_state(state, [_item("a", status="queued")],
+    _, _, head_changed = update_state(state, [_item("a", status="queued")],
                                      now=10.0, new_head_sha="sha1")
-    assert force_push is False
+    assert head_changed is False
 
 
-def test_force_push_detected_when_prior_head_sha_was_none():
+def test_push_detected_when_prior_head_sha_was_none():
     # Regression: if the initial GraphQL fetch returned headRefOid: None,
     # state.head_sha is None. The first tick that reveals a real SHA must
-    # still be detected as a force-push so timers get reset against the
+    # still be detected as a push so timers get reset against the
     # correct baseline.
     state = initial_state([_item("a", status="queued")], head_sha=None)
-    new_state, events, force_push = update_state(
+    new_state, events, head_changed = update_state(
         state, [_item("a", status="queued")], now=10.0, new_head_sha="sha1",
     )
-    assert force_push is True
+    assert head_changed is True
     assert events == []
     assert new_state.head_sha == "sha1"
 
 
-def test_no_force_push_when_both_head_shas_are_none():
+def test_no_push_when_both_head_shas_are_none():
     # Regression: when we still don't have a SHA at all, we can't claim a
-    # force-push — there's nothing to compare against yet.
+    # push — there's nothing to compare against yet.
     state = initial_state([_item("a", status="queued")], head_sha=None)
-    new_state, _, force_push = update_state(
+    new_state, _, head_changed = update_state(
         state, [_item("a", status="queued")], now=10.0, new_head_sha=None,
     )
-    assert force_push is False
+    assert head_changed is False
     assert new_state.head_sha is None
 
 
 def test_transient_null_head_sha_does_not_clobber_known_head_sha():
     # Regression: a tick where new_head_sha is None (e.g. a flaky/empty
     # GraphQL response) must not erase the known state.head_sha or be
-    # treated as a force-push.
+    # treated as a push.
     state = initial_state([_item("a", status="queued")], head_sha="sha1")
-    new_state, _, force_push = update_state(
+    new_state, _, head_changed = update_state(
         state, [_item("a", status="queued")], now=10.0, new_head_sha=None,
     )
-    assert force_push is False
+    assert head_changed is False
     assert new_state.head_sha == "sha1"
 
 
@@ -190,19 +189,13 @@ def test_required_check_in_expected_state_stalls_after_timeout():
     assert len(stalled) == 1
 
 
-def test_required_check_timer_resets_on_status_change():
-    item_pending = _item("x", kind="status_context", status="pending",
-                          required=True, workflow_name=None)
-    state = initial_state([item_pending])
-    state, _, _ = update_state(state, [item_pending], now=0.0)
-
-    # Status moves from pending to in_progress (still a CheckRun-like change)
-    item_active = _item("x", kind="status_context", status="completed",
-                         conclusion="success", required=True, workflow_name=None)
-    state, _, _ = update_state(state, [item_active], now=50.0)
-    # Timer cleared, can't be stalled
-    assert not stalled_required_keys(state, now=200.0, stalled_timeout=60.0,
-                                     ignore_rules=[])
+def test_required_check_timer_ends_when_the_check_reports():
+    expected = _item("x", kind="status_context", status="expected", required=True, workflow_name=None)
+    state = initial_state([expected])
+    state, _, _ = update_state(state, [expected], now=0.0)
+    reported = _item("x", kind="status_context", status="pending", required=True, workflow_name=None)
+    state, _, _ = update_state(state, [reported], now=50.0)
+    assert not stalled_required_keys(state, now=200.0, stalled_timeout=60.0, ignore_rules=[])
 
 
 def test_non_required_check_never_stalls():
@@ -224,7 +217,7 @@ def test_ignored_check_does_not_stall():
                                      ignore_rules=rules)
 
 
-def test_timer_persists_across_ticks_if_check_still_not_started():
+def test_timer_persists_across_ticks_if_check_still_unreported():
     item = _item("ci", kind="status_context", status="expected", required=True,
                  workflow_name=None)
     state = initial_state([item])
@@ -337,11 +330,12 @@ def test_queued_only_upstream_still_stalls_downstream_known_boundary():
     )
 
 
-def test_not_started_statuses_contains_expected():
-    assert "expected" in NOT_STARTED_STATUSES
-    assert "queued" in NOT_STARTED_STATUSES
-    assert "pending" in NOT_STARTED_STATUSES
-    assert "waiting" in NOT_STARTED_STATUSES
-    assert "requested" in NOT_STARTED_STATUSES
-    assert "completed" not in NOT_STARTED_STATUSES
-    assert "in_progress" not in NOT_STARTED_STATUSES
+@pytest.mark.parametrize("status", ["queued", "pending", "waiting", "requested"])
+@pytest.mark.parametrize("kind", ["actions", "check_run", "status_context"])
+def test_registered_required_check_never_stalls(kind, status):
+    # GitHub has the check; it is waiting for a runner, an approval or its reporter.
+    item = _item("Test (macos-latest)", kind=kind, status=status, required=True)
+    state = initial_state([item])
+    for now in (0.0, 1000.0):
+        state, _, _ = update_state(state, [item], now=now)
+    assert stalled_required_keys(state, now=1000.0, stalled_timeout=60.0, ignore_rules=[]) == []

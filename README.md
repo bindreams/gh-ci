@@ -7,10 +7,11 @@ Replaces hand-rolled `gh run watch` + `gh pr checks` loops with a tool that:
 - Exits on first red check (fail fast).
 - Downloads logs for in-progress jobs too (not only completed ones).
 - Accepts any GitHub URL — PR, run, job, or workflow — as a target.
+- Keeps watching through network failures and GitHub server errors, and says so on stderr.
 
 ## Install
 
-Requires the latest [`gh`](https://cli.github.com/); older versions are not supported.
+Requires [`gh`](https://cli.github.com/), logged in (`gh auth login`) or with `GH_TOKEN` set. gh-ci takes the login from it and sends its requests to GitHub itself. `watch` retries network and server failures, but GitHub's rate limit ends it (exit 6).
 
 ```sh
 uv tool install ~/src/gh-ci                              # local clone
@@ -44,7 +45,7 @@ Run `gh-ci <subcommand> --help` for full details, including the exit-code table.
 - Job URL: `https://github.com/<owner>/<repo>/actions/runs/<run_id>/job/<job_id>` (or `/jobs/<job_id>`)
 - Workflow URL: `https://github.com/<owner>/<repo>/actions/workflows/<name>.yml` (optional `?branch=<b>`). Selects the run for the current tip of `<owner>/<repo>`'s branch (default: the default branch), never a fork PR's run on a same-named branch; use the PR or run URL for those.
 
-GitHub Enterprise Server hosts are accepted; the host is plumbed through to `gh`.
+GitHub Enterprise hosts are accepted; log in to them with `gh auth login --hostname <host>`.
 
 ### `--ignore prefix:id`
 
@@ -56,7 +57,7 @@ May be repeated. Matching is exact and case-sensitive.
 
 ## Defaults
 
-- `--interval` = `10s`
+- `--interval` = `10s` (must be longer than 0)
 - `--timeout` = `30m` (`0` disables)
 - `--stalled-timeout` = `60s`
 
@@ -100,9 +101,9 @@ uv run python scripts/capture_fixture.py <fixture-name> -- gh api ...
 ### Conventions
 
 - TDD throughout: write the failing test first.
-- `gh.py` is the only module that calls `subprocess`. All other tests use `FakeGh`.
-- `clock.py` provides a `Clock` protocol. All time-dependent code uses an injected clock; tests use `FakeClock`. No real `time.sleep` in tests.
-- Every `gh api` call passes `-X GET` (or the appropriate method) explicitly.
+- `github.py` is the only module that talks to GitHub or runs `gh`. Its tests use a real local server; tests of the other modules use `FakeGh`.
+- `clock.py` provides a `Clock` protocol. `watch` takes its time from it, and tests use `FakeClock`; the request limits in `github.py` run on real time.
+- The token is never printed and never sent to another server.
 
 ## Color
 
@@ -133,7 +134,7 @@ Argparse-generated errors (unknown subcommand, `--help`) are not colored — the
 ## Known limitations (v1)
 
 - A PR is reported `green` only once every GitHub Actions check suite on the head commit has reached a terminal state — including a workflow run that is queued but has not yet created its job check runs (it shows under `In progress (no jobs reported yet)`). Third-party app check suites with no workflow run (e.g. renovate) are not waited on. Residual: a single `status` snapshot taken before GitHub has created a workflow's check suite at all cannot see that workflow; `watch` covers it on a later poll.
-- Required-check stalled detection only fires once the whole run goes quiescent — no job *in progress* and no state change for the `--stalled-timeout` window — with a required check still unreported, so a check waiting on a *running* `needs:` upstream is not falsely flagged. gh-ci does not read the workflow's `needs:`-graph, so it can't fully tell "blocked" from "orphaned", and two cases remain: an upstream that is only *queued* (not yet running) with nothing else active is treated as quiescent and its downstream can still be flagged; and because liveness is whole-run, a single in-progress job anywhere holds the gate open for every required check. It only catches checks GitHub lists in the rollup (including `state == "expected"`); checks GitHub never lists at all are invisible.
+- Only a required check that nobody has registered (`expected`) can stall; a queued, waiting or pending one is waited for until `--timeout`. Stalled detection only fires once the whole run goes quiescent — no job *in progress* and no state change for the `--stalled-timeout` window — with a required check still unreported, so a check waiting on a *running* `needs:` upstream is not falsely flagged. gh-ci does not read the workflow's `needs:`-graph, so it can't fully tell "blocked" from "orphaned", and two cases remain: an upstream that is only *queued* (not yet running) with nothing else active is treated as quiescent and its downstream can still be flagged; and because liveness is whole-run, a single in-progress job anywhere holds the gate open for every required check. It only catches checks GitHub lists in the rollup (including `state == "expected"`); checks GitHub never lists at all are invisible.
 - Cancelled jobs (including supersede-by-newer-push cancellations) count as failures. Re-run on the fresh push if you hit this.
 - No integration tests against real GitHub. Bugs found while dogfooding become unit tests.
 

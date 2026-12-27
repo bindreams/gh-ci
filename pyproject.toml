@@ -9,6 +9,9 @@ requires-python = ">=3.10"
 dependencies = [
     "pytimeparse2>=1.7",
     "platformdirs>=4.0",
+    "httpx[socks]>=0.28",
+    "truststore>=0.10",
+    "anyio>=4",
 ]
 
 [project.scripts]
@@ -24,7 +27,7 @@ packages = ["src/ghci"]
 [dependency-groups]
 dev = [
     "pytest>=8.0",
-    "pytest-subprocess>=1.5",
+    "trustme>=1.2.1",
 ]
 
 [tool.pytest.ini_options]

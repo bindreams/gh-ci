@@ -1,11 +1,18 @@
 from __future__ import annotations
 
 import io
+import os
+import subprocess
+import sys
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
 
 from ghci.cli import ExitCode, main
+from ghci.clock import FakeClock
+from ghci.github import GitHubTransientError
 
 
 # Help & no subcommand =====
@@ -147,14 +154,14 @@ def test_logs_writes_to_output_dir(fake_gh, tmp_path):
     assert len(subdirs) == 1
 
 
-# GhError → exit 6 =====
+# GitHubError → exit 6 =====
 
 
 def test_gh_error_exits_6(fake_gh):
-    from ghci.gh import GhError
+    from ghci.github import GitHubError
 
     def gh_get(path, *, host=None, paginate=False):
-        raise GhError(returncode=1, stderr="gh: HTTP 401: Bad credentials")
+        raise GitHubError("gh: HTTP 401: Bad credentials")
 
     err = io.StringIO()
     code = main(["status", "https://github.com/o/r/pull/1"],
@@ -177,21 +184,6 @@ def test_sigint_exits_130(fake_gh):
                  stderr=err)
     assert code == 130
     assert "Interrupted" in err.getvalue()
-
-
-# gh CLI missing → exit 6 =====
-
-
-def test_gh_missing_exits_6(fake_gh):
-    def gh_get(path, *, host=None, paginate=False):
-        raise FileNotFoundError("[Errno 2] No such file or directory: 'gh'")
-
-    err = io.StringIO()
-    code = main(["status", "https://github.com/o/r/pull/1"],
-                 gh_get=gh_get, gh_graphql_fn=fake_gh.gh_graphql,
-                 stderr=err)
-    assert code == 6
-    assert "gh" in err.getvalue()
 
 
 # RunTarget with no jobs yet =====
@@ -317,13 +309,13 @@ def test_logs_workflow_downloads_tip_run_not_newest_fork_run(fake_gh, tmp_path):
 
 def test_watch_workflow_missing_branch_exits_2(fake_gh):
     """watch exits 2 when the workflow target's branch does not exist."""
-    from ghci.gh import GhError
+    from ghci.github import GitHubError
 
     fake_gh.set_get("/repos/o/r", {"default_branch": "main"})
 
     def gh_get(path, **kw):
         if path == "/repos/o/r/branches/main":
-            raise GhError(returncode=1, stderr="gh: Branch not found (HTTP 404)")
+            raise GitHubError("Branch not found (HTTP 404)", status=404)
         return fake_gh.gh_get(path, **kw)
 
     err = io.StringIO()
@@ -355,6 +347,189 @@ def test_unexpected_oserror_exits_1_no_traceback(fake_gh):
     assert "unexpected" in stderr_value.lower()
     assert "disk full" in stderr_value
     assert "Traceback (most recent call last)" not in stderr_value
+
+
+def test_defect_in_gh_ci_prints_a_traceback(fake_gh):
+    # A bug report needs the place it happened, not only "'NoneType' object has no attribute 'get'".
+    err = io.StringIO()
+    code = main(["status", "https://github.com/o/r/pull/1"],
+                gh_get=lambda path, **kw: None, gh_graphql_fn=lambda query, **kw: None, stderr=err)
+    assert code == 1
+    assert "gh-ci: unexpected error" in err.getvalue()
+    assert "Traceback (most recent call last)" in err.getvalue()
+    assert "checks.py" in err.getvalue()
+
+
+@pytest.mark.parametrize("flag, value", [
+    *[(flag, v) for flag in ("--interval", "--timeout", "--stalled-timeout") for v in ("-5", "-5s", "nan", "inf")],
+    ("--interval", "0"),
+])
+def test_impossible_duration_exits_2(fake_gh, flag, value):
+    err = io.StringIO()
+    code = main(["watch", "https://github.com/o/r/pull/1", f"{flag}={value}"],
+                gh_get=fake_gh.gh_get, gh_graphql_fn=fake_gh.gh_graphql, stderr=err)
+    assert code == 2
+    assert flag in err.getvalue()
+
+
+def test_name_the_output_encoding_lacks_does_not_crash(fake_gh):
+    fake_gh.set_get("/repos/o/r/actions/runs/1", {"id": 1, "name": "CI", "status": "completed"})
+    fake_gh.set_get("/repos/o/r/actions/runs/1/jobs",
+                    {"jobs": [{"id": 1, "name": "Build 🚀", "status": "completed", "conclusion": "success"}]})
+    raw = io.BytesIO()
+    out = io.TextIOWrapper(raw, encoding="cp1252")  # a Windows pipe
+    code = main(["status", "https://github.com/o/r/actions/runs/1"], gh_get=fake_gh.gh_get,
+                gh_graphql_fn=fake_gh.gh_graphql, stdout=out, stderr=io.StringIO())
+    out.flush()
+    assert code == 0
+    assert b"Passed: Build \\U0001f680" in raw.getvalue()
+
+
+def test_watch_retries_the_default_branch_lookup(fake_gh):
+    fake_gh.set_get("/repos/o/r", {"default_branch": "main"})
+    fake_gh.set_get("/repos/o/r/branches/main", {"commit": {"sha": "a"}})
+    fake_gh.set_get("/repos/o/r/actions/workflows/ci.yml/runs", {"workflow_runs": [
+        {"id": 5, "name": "CI", "head_repository": {"full_name": "o/r"}}]})
+    fake_gh.set_get("/repos/o/r/actions/runs/5/jobs",
+                    {"jobs": [{"id": 1, "name": "build", "status": "completed", "conclusion": "success"}]})
+    failures = [GitHubTransientError("gh: HTTP 502")] * 2
+
+    def gh_get(path, **kw):
+        if failures:
+            raise failures.pop()
+        return fake_gh.gh_get(path, **kw)
+
+    out, err, clock = io.StringIO(), io.StringIO(), FakeClock()
+    code = main(["watch", "https://github.com/o/r/actions/workflows/ci.yml"], gh_get=gh_get,
+                gh_graphql_fn=fake_gh.gh_graphql, stdout=out, stderr=err, clock=clock)
+    assert code == 0, err.getvalue()
+    assert clock.now() == 20.0
+
+
+@pytest.mark.parametrize("flag", ["--timeout", "--stalled-timeout"])
+def test_limits_longer_than_any_sleep_are_accepted(fake_gh, flag):
+    fake_gh.set_get("/repos/o/r/actions/runs/1", {"id": 1, "name": "CI", "status": "completed"})
+    fake_gh.set_get("/repos/o/r/actions/runs/1/jobs",
+                    {"jobs": [{"id": 1, "name": "b", "status": "completed", "conclusion": "success"}]})
+    code = main(["watch", "https://github.com/o/r/actions/runs/1", f"{flag}=1e300"], gh_get=fake_gh.gh_get,
+                gh_graphql_fn=fake_gh.gh_graphql, stdout=io.StringIO(), stderr=io.StringIO(), clock=FakeClock())
+    assert code == 0
+
+
+def test_time_spent_finding_the_target_counts_towards_the_timeout(fake_gh):
+    def gh_get(path, **kw):
+        raise GitHubTransientError("gh: HTTP 502")
+
+    out, clock = io.StringIO(), FakeClock()
+    code = main(["watch", "https://github.com/o/r/actions/workflows/ci.yml", "--timeout", "35s"],
+                gh_get=gh_get, gh_graphql_fn=fake_gh.gh_graphql, stdout=out, stderr=io.StringIO(), clock=clock)
+    assert code == 7
+    assert clock.now() == 35.0
+    assert "timeout reached" in out.getvalue()
+
+
+def test_time_of_a_late_target_lookup_is_taken_off_the_timeout(fake_gh):
+    fake_gh.set_get("/repos/o/r", {"default_branch": "main"})
+    fake_gh.set_get("/repos/o/r/branches/main", {"commit": {"sha": "a"}})
+    fake_gh.set_get("/repos/o/r/actions/workflows/ci.yml/runs", {"workflow_runs": [
+        {"id": 5, "name": "CI", "head_repository": {"full_name": "o/r"}}]})
+    fake_gh.set_get("/repos/o/r/actions/runs/5/jobs",
+                    {"jobs": [{"id": 1, "name": "build", "status": "in_progress", "conclusion": None}]})
+    failures = [GitHubTransientError("Bad Gateway (HTTP 502)")] * 2
+
+    def gh_get(path, **kw):
+        if failures:
+            raise failures.pop()
+        return fake_gh.gh_get(path, **kw)
+
+    clock = FakeClock()
+    code = main(["watch", "https://github.com/o/r/actions/workflows/ci.yml", "--timeout", "35s"], gh_get=gh_get,
+                gh_graphql_fn=fake_gh.gh_graphql, stdout=io.StringIO(), stderr=io.StringIO(), clock=clock)
+    assert code == 7
+    assert clock.now() == 35.0
+
+
+def test_missing_file_of_our_own_is_not_blamed_on_gh(fake_gh):
+    def gh_get(path, **kw):
+        raise FileNotFoundError(2, "No such file or directory", "manifest.json")
+
+    err = io.StringIO()
+    code = main(["status", "https://github.com/o/r/pull/1"], gh_get=gh_get,
+                gh_graphql_fn=fake_gh.gh_graphql, stderr=err)
+    assert code == 1
+    assert "manifest.json" in err.getvalue()
+
+
+@pytest.mark.parametrize("command", ["status", "watch", "logs"])
+@pytest.mark.parametrize("path", ["pull/1", "actions/runs/5", "actions/runs/5/job/1", "actions/workflows/ci.yml"])
+def test_every_request_goes_to_the_targets_host(fake_gh, tmp_path, command, path):
+    run = {"id": 5, "name": "CI", "status": "completed", "conclusion": "success", "head_repository": {"full_name": "o/r"}}
+    job = {"id": 1, "run_id": 5, "name": "build", "status": "completed", "conclusion": "success"}
+    fake_gh.set_get("/repos/o/r", {"default_branch": "main"})
+    fake_gh.set_get("/repos/o/r/pulls/1", {"state": "open", "mergeable": True, "mergeable_state": "clean", "head": {"sha": "a"}})
+    fake_gh.set_get("/repos/o/r/branches/main", {"commit": {"sha": "a"}})
+    fake_gh.set_get("/repos/o/r/actions/workflows/ci.yml/runs", {"workflow_runs": [run]})
+    fake_gh.set_get("/repos/o/r/actions/runs/5", run)
+    fake_gh.set_get("/repos/o/r/actions/runs/5/jobs", {"jobs": [job]})
+    fake_gh.set_get("/repos/o/r/actions/jobs/1", job)
+    fake_gh.queue_graphql({"repository": {"pullRequest": {
+        "headRefOid": "a", "commits": {"nodes": [{"commit": {"statusCheckRollup": {"contexts": {
+            "pageInfo": {"hasNextPage": False, "endCursor": None},
+            "nodes": [{
+                "__typename": "CheckRun", "name": "build", "status": "COMPLETED", "conclusion": "SUCCESS",
+                "startedAt": None, "completedAt": None, "isRequired": True, "detailsUrl": "u",
+                "checkSuite": {"app": {"slug": "github-actions"},
+                               "workflowRun": {"databaseId": 5, "workflow": {"name": "CI"}}},
+            }],
+        }}}}]},
+    }}})
+    downloads = []
+
+    def download(path, dest, *, host):
+        downloads.append({"host": host})
+        return dest.write_bytes(b"log")
+
+    args = [command, f"https://git.example.com/o/r/{path}"]
+    code = main(args + (["--output-dir", str(tmp_path)] if command == "logs" else []),
+                gh_get=fake_gh.gh_get, gh_graphql_fn=fake_gh.gh_graphql, gh_download_fn=download,
+                stdout=io.StringIO(), stderr=io.StringIO(), clock=FakeClock())
+    assert code == 0
+    assert {c["host"] for c in fake_gh.get_calls + fake_gh.graphql_calls + downloads} == {"git.example.com"}
+    assert len(downloads) == (command == "logs")
+
+
+# The installed command =====
+
+
+def test_installed_command_retries_what_may_pass_and_stops_at_what_will_not():
+    # The real program with its real gh and network code, behind a proxy that fails twice and then refuses.
+    answers = [503, 502, 403]
+
+    class Proxy(BaseHTTPRequestHandler):
+        def do_CONNECT(self) -> None:
+            self.send_error(answers.pop(0))
+
+        def log_message(self, *args) -> None:
+            pass
+
+    proxy = ThreadingHTTPServer(("127.0.0.1", 0), Proxy)
+    threading.Thread(target=proxy.serve_forever, args=(0.005,), daemon=True).start()
+    env = {**os.environ, "GH_TOKEN": "s3cret", "HTTPS_PROXY": f"http://127.0.0.1:{proxy.server_port}",
+           "NO_PROXY": "", "no_proxy": "",
+           "PYTHONIOENCODING": "utf-8"}  # before Python 3.15, Windows has its own
+    try:
+        proc = subprocess.run(
+            [str(Path(sys.executable).with_name("gh-ci")), "watch", "https://github.com/o/r/pull/1", "--interval", "0.01"],
+            env=env, capture_output=True, encoding="utf-8",
+        )
+    finally:
+        proxy.shutdown()
+        proxy.server_close()
+    assert proc.returncode == 6, proc.stderr
+    assert proc.stderr.count("retrying in") == 2
+    assert "403" in proc.stderr.splitlines()[-1]
+    assert answers == []
+    assert "s3cret" not in proc.stdout + proc.stderr
 
 
 # Color tests =====

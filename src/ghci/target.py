@@ -5,8 +5,6 @@ from dataclasses import dataclass
 from typing import Callable, Union
 from urllib.parse import parse_qs, urlparse
 
-from ghci.gh import gh_api_get
-
 
 class TargetParseError(ValueError):
     """Raised when the target string cannot be resolved to a known target form."""
@@ -17,7 +15,7 @@ class EmptyTargetError(ValueError):
 
     Triggered when a WorkflowTarget's branch doesn't exist, or (status, logs)
     the branch tip has no run of the workflow yet. The CLI surfaces this as
-    exit code 2 with a clear message.
+    exit code 2.
     """
 
 
@@ -97,13 +95,15 @@ _WORKFLOW_RE = re.compile(
 _BRANCH_IN_QUERY_RE = re.compile(r"branch:([^\s+]+)")
 
 
-def resolve_target(url: str, *, gh_get: GhGetFn = gh_api_get) -> ResolvedTarget:
+def resolve_target(url: str, *, gh_get: GhGetFn) -> ResolvedTarget:
     parsed = urlparse(url)
     if not parsed.scheme or not parsed.netloc:
         raise TargetParseError(
             f"Not a recognized target: {url!r}. {_SUPPORTED_FORMS_MSG}"
         )
     host = parsed.netloc.lower()
+    if host.endswith(".github.com"):
+        host = "github.com"  # the name gh keeps the login under
     path = parsed.path.rstrip("/")
     if not path:
         raise TargetParseError(
@@ -147,7 +147,7 @@ def resolve_target(url: str, *, gh_get: GhGetFn = gh_api_get) -> ResolvedTarget:
         owner, repo, wf = m["owner"], m["repo"], m["wf"]
         branch = _extract_branch(parsed.query)
         if branch is None:
-            data = gh_get(f"/repos/{owner}/{repo}", host=_host_for_gh(host))
+            data = gh_get(f"/repos/{owner}/{repo}", host=host)
             branch = data["default_branch"] if isinstance(data, dict) else "main"
         return WorkflowTarget(
             owner=owner,
@@ -173,13 +173,3 @@ def _extract_branch(query: str) -> str | None:
         if m:
             return m.group(1)
     return None
-
-
-def _host_for_gh(host: str) -> str | None:
-    # gh defaults to github.com; only pass --hostname for non-default.
-    return None if host == "github.com" else host
-
-
-def host_for_gh(target: ResolvedTarget) -> str | None:
-    """Public helper: extract the host for gh API calls (None for github.com)."""
-    return _host_for_gh(target.host)

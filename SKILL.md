@@ -10,7 +10,7 @@ When verifying CI on a PR or run, **always** use `gh-ci`. Do not hand-roll polli
 ## Three subcommands
 
 - `gh-ci status <target>` — single snapshot; never blocks. Use this first.
-- `gh-ci watch <target>` — blocks until decisive. Always pass `--timeout` if you have a budget; default is 30m. Safe to run right after `git push`; it waits for GitHub to register the new commit's CI (bounded by `--stalled-timeout`).
+- `gh-ci watch <target>` — blocks until decisive. Always pass `--timeout` if you have a budget; default is 30m. Safe to run right after `git push`; it waits for GitHub to register the new commit's CI (bounded by `--stalled-timeout`). A lost connection or a GitHub server error does not end it; it retries every `--interval` until `--timeout`.
 - `gh-ci logs <target>` — downloads all job logs (including in-progress) to `<download dir>/gh-ci-<run_id>-<ts>/`. Paths print on stderr. Read `manifest.json` to know which are partial or truncated.
 
 ## `<target>` is a GitHub URL
@@ -40,5 +40,5 @@ Non-zero on any failure. Run `gh-ci <subcommand> --help` for the exact mapping. 
 
 ## Known limitations
 
-- Required-check stalled detection only fires once the whole run goes quiescent — no job *in progress* and no state change for the `--stalled-timeout` window — while a required check is still unreported. A check waiting on a *running* `needs:` upstream is *not* flagged. Caveat: an upstream that is only *queued* (not yet running) with nothing else active is treated as quiescent, so its downstream can still be flagged (gh-ci does not read the `needs:`-graph). It sees only checks GitHub surfaces in the rollup (including the `state == "expected"` "waiting to be reported" case); it does *not* catch checks that GitHub never lists at all.
+- Only a required check that nobody has registered (`expected`) can stall; a queued, waiting or pending one is waited for until `--timeout`. Stalled detection only fires once the whole run goes quiescent — no job *in progress* and no state change for the `--stalled-timeout` window — while a required check is still unreported. A check waiting on a *running* `needs:` upstream is *not* flagged. Caveat: an upstream that is only *queued* (not yet running) with nothing else active is treated as quiescent, so its downstream can still be flagged (gh-ci does not read the `needs:`-graph). It sees only checks GitHub surfaces in the rollup (including the `state == "expected"` "waiting to be reported" case); it does *not* catch checks that GitHub never lists at all.
 - Cancelled jobs (including supersede-by-newer-push cancellations) count as failures. Re-run on the fresh push if you hit this.

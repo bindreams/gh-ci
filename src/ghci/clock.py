@@ -14,7 +14,9 @@ class RealClock:
         return time.monotonic()
 
     def sleep(self, seconds: float) -> None:
-        time.sleep(seconds)
+        ends = self.now() + seconds
+        while (left := ends - self.now()) > 0:
+            time.sleep(min(left, 86400))  # each OS refuses sleeps longer than its own limit
 
 
 class FakeClock:

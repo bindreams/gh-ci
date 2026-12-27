@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from ghci.checks import (
-    CheckItem,
     Outcome,
     classify_conclusion,
     fetch_job,
@@ -11,7 +10,7 @@ from ghci.checks import (
     fetch_branch_tip,
     fetch_workflow_run_for_sha,
 )
-from ghci.gh import GhError
+from ghci.github import GitHubError
 from ghci.target import EmptyTargetError
 
 import pytest
@@ -313,7 +312,7 @@ def test_fetch_run_jobs_paginated():
         }
 
     items = fetch_run_jobs("foo", "bar", 1234, workflow_name="CI", gh_get=gh_get)
-    assert captured["path"] == "/repos/foo/bar/actions/runs/1234/jobs"
+    assert captured["path"] == "/repos/foo/bar/actions/runs/1234/jobs?per_page=100"
     assert captured["paginate"] is True
     assert len(items) == 2
     assert items[0].kind == "actions"
@@ -410,7 +409,7 @@ def test_fetch_branch_tip_returns_commit_sha():
 
 def test_fetch_branch_tip_missing_branch_raises_empty_target():
     def gh_get(path, *, host=None, paginate=False):
-        raise GhError(returncode=1, stderr="gh: Branch not found (HTTP 404)")
+        raise GitHubError("Branch not found (HTTP 404)", status=404)
 
     with pytest.raises(EmptyTargetError, match="not found"):
         fetch_branch_tip("foo", "bar", "main", gh_get=gh_get)
@@ -418,9 +417,9 @@ def test_fetch_branch_tip_missing_branch_raises_empty_target():
 
 def test_fetch_branch_tip_other_errors_propagate():
     def gh_get(path, *, host=None, paginate=False):
-        raise GhError(returncode=1, stderr="gh: Server Error (HTTP 502)")
+        raise GitHubError("Server Error (HTTP 502)", status=502)
 
-    with pytest.raises(GhError):
+    with pytest.raises(GitHubError):
         fetch_branch_tip("foo", "bar", "main", gh_get=gh_get)
 
 
@@ -428,7 +427,7 @@ def test_fetch_branch_tip_other_errors_propagate():
 
 
 def test_placeholder_synthesized_for_queued_actions_suite_with_no_jobs():
-    # Reproduces hole#440: a fast check is done (in contexts) while a real CI
+    # A fast check is done (in contexts) while a real CI
     # run is queued with zero job check runs (only present as a check suite).
     fn = _gh_graphql_returning(_graphql_payload(
         [_checkrun_actions_node(name="Validate PR title", workflow="Semantic PR Title",
@@ -641,3 +640,16 @@ def test_suite_node_missing_optional_fields_yields_placeholder_without_raising()
     assert placeholders[0].name == "GitHub Actions workflow"
     assert placeholders[0].workflow_name is None
     assert placeholders[0].run_id == 200
+
+
+def test_branch_name_is_escaped_in_requests():
+    paths = []
+
+    def gh_get(path, **kwargs):
+        paths.append(path)
+        return {"workflow_runs": [], "commit": {"sha": "abc"}}
+
+    fetch_workflow_run_for_sha("foo", "bar", "ci.yml", branch="fix/#1&x", head_sha="abc", gh_get=gh_get)
+    fetch_branch_tip("foo", "bar", "fix/#1&x", gh_get=gh_get)
+    assert "?branch=fix/%231%26x&" in paths[0]
+    assert paths[1] == "/repos/foo/bar/branches/fix/%231%26x"

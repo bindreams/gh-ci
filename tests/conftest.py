@@ -6,7 +6,7 @@ import pytest
 
 
 class FakeGh:
-    """A controllable fake for gh_api_get and gh_api_graphql."""
+    """A controllable fake for GitHub.get and GitHub.graphql."""
 
     def __init__(self) -> None:
         # Each path can map to either a single response (returned each call)
@@ -29,9 +29,10 @@ class FakeGh:
     def queue_graphql(self, *responses: dict) -> None:
         self.graphql_responses.extend(responses)
 
-    # gh_api_get drop-in =====
+    # get =====
 
-    def gh_get(self, path: str, *, host: str | None = None, paginate: bool = False):
+    def gh_get(self, path: str, *, host: str | None = None, paginate: bool = False,
+               time_limit: float | None = None):
         self.get_calls.append({"path": path, "host": host, "paginate": paginate})
         # Strip query string for path matching.
         base = path.split("?", 1)[0]
@@ -43,9 +44,9 @@ class FakeGh:
                 return resp
         raise AssertionError(f"FakeGh: no response set for {path!r}")
 
-    # gh_api_graphql drop-in =====
+    # graphql =====
 
-    def gh_graphql(self, query: str, *, host: str | None = None, **variables):
+    def gh_graphql(self, query: str, *, host: str | None = None, time_limit: float | None = None, **variables):
         self.graphql_calls.append({"host": host, "variables": variables})
         if not self.graphql_responses:
             raise AssertionError("FakeGh: no graphql responses queued")

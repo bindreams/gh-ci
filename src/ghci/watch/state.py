@@ -7,9 +7,9 @@ from ghci.checks import CheckItem
 from ghci.ignore import IgnoreRule, matches as ignore_matches
 
 
-NOT_STARTED_STATUSES = frozenset(
-    {"queued", "pending", "waiting", "requested", "expected"}
-)
+# The status of a required check that GitHub waits for but nobody has registered.
+# A queued, waiting or pending check is registered, so it never stalls.
+_UNREPORTED_STATUS = "expected"
 
 
 CheckKey = tuple[str, str, str | None]  # (kind, name, workflow_name)
@@ -32,10 +32,10 @@ class WatchState:
     items_by_key: dict[CheckKey, CheckItem] = field(default_factory=dict)
     timer_starts: dict[CheckKey, float] = field(default_factory=dict)
     head_sha: str | None = None
-    # Wall-clock of the last poll at which the *run* showed forward progress —
+    # Time of the last poll at which the *run* showed forward progress —
     # any non-ignored item in_progress (level) or any non-ignored started/
     # concluded event (edge). Used to gate the stall verdict on whole-run
-    # quiescence rather than on a single check's not-started timer. None until
+    # quiescence rather than on a single check's timer. None until
     # the first update_state call.
     last_active: float | None = None
 
@@ -55,37 +55,34 @@ def update_state(
     new_head_sha: str | None = None,
     ignore_rules: list[IgnoreRule] | None = None,
 ) -> tuple[WatchState, list[Event], bool]:
-    """Diff state against new_items and return (new_state, events, force_pushed).
+    """Diff state against new_items and return (new_state, events, head_changed).
 
-    On force-push: rebuild state from new_items, reset all timers, emit no events.
+    On a push: rebuild state from new_items, reset all timers, emit no events.
     Otherwise: emit Events for transitions and update timers.
     """
-    # Force-push detection: any time we observe a new, real SHA that differs
+    # Push detection: any time we observe a new, real SHA that differs
     # from what we previously had (including the None we had before we knew
     # any SHA), treat it as a baseline reset. We require new_head_sha to be
-    # non-None so we don't flag a transient null tick as a force-push.
-    force_pushed = (
+    # non-None so we don't flag a transient null tick as a push.
+    head_changed = (
         new_head_sha is not None
         and new_head_sha != state.head_sha
     )
     next_state = WatchState(head_sha=new_head_sha if new_head_sha is not None else state.head_sha)
 
-    if force_pushed:
+    if head_changed:
         for it in new_items:
             next_state.items_by_key[_key(it)] = it
         # Re-seed timers based on the new SHA's snapshot.
         for it in new_items:
-            if _is_not_started(it):
+            if _is_unreported(it):
                 next_state.timer_starts[_key(it)] = now
-        # Anchor the quiescence baseline at the force-push instant, so the
+        # Anchor the quiescence baseline at the push instant, so the
         # post-push idle window is measured from here, not from the next poll.
-        # (Instant staleness is already prevented by the timer reseed above and
-        # by the loop skipping exit-evaluation on the force-push tick.)
         next_state.last_active = now
         return next_state, [], True
 
     events: list[Event] = []
-    new_keys = {_key(it) for it in new_items}
 
     for it in new_items:
         key = _key(it)
@@ -113,21 +110,13 @@ def update_state(
     for it in new_items:
         key = _key(it)
         prev = state.items_by_key.get(key)
-        if _is_not_started(it):
+        if _is_unreported(it):
             # Continue or start the timer.
             if prev is not None and key in state.timer_starts and prev.status == it.status:
-                # Same not-started status — carry timer forward.
+                # Still unreported — carry the timer forward.
                 next_state.timer_starts[key] = state.timer_starts[key]
             else:
-                # First poll in this not-started state, or status changed.
                 next_state.timer_starts[key] = now
-        # If item is no longer not-started, the timer simply doesn't carry forward
-        # (omitted from next_state.timer_starts).
-
-    # Drop timers for checks that disappeared entirely.
-    for key in list(state.timer_starts):
-        if key not in new_keys:
-            next_state.timer_starts.pop(key, None)
 
     # Run-level liveness: the run is "active" this poll if any non-ignored item
     # is currently in_progress (level signal — a slow build emits no events for
@@ -159,8 +148,8 @@ def update_state(
     return next_state, events, False
 
 
-def _is_not_started(item: CheckItem) -> bool:
-    return item.status in NOT_STARTED_STATUSES
+def _is_unreported(item: CheckItem) -> bool:
+    return item.status == _UNREPORTED_STATUS
 
 
 def stalled_required_keys(
@@ -170,14 +159,13 @@ def stalled_required_keys(
     stalled_timeout: float,
     ignore_rules: list[IgnoreRule],
 ) -> list[CheckItem]:
-    """Return required checks that are stalled: not-started past the timer AND
+    """Return required checks that are stalled: unreported past the timer AND
     the whole run quiescent for the timeout.
 
     Gated on whole-run quiescence: while the run is making progress (any job
-    in_progress, or a state change within the timeout window) a not-started
+    in_progress, or a state change within the timeout window) an unreported
     required check is legitimately waiting (e.g. blocked on a needs: upstream),
-    not stalled. Only once the run has been quiescent for the full timeout do
-    we escalate.
+    not stalled.
     """
     if state.last_active is None or now - state.last_active <= stalled_timeout:
         return []
