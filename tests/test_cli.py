@@ -515,7 +515,8 @@ def test_installed_command_retries_what_may_pass_and_stops_at_what_will_not():
     proxy = ThreadingHTTPServer(("127.0.0.1", 0), Proxy)
     threading.Thread(target=proxy.serve_forever, args=(0.005,), daemon=True).start()
     env = {**os.environ, "GH_TOKEN": "s3cret", "HTTPS_PROXY": f"http://127.0.0.1:{proxy.server_port}",
-           "NO_PROXY": "", "no_proxy": ""}
+           "NO_PROXY": "", "no_proxy": "",
+           "PYTHONIOENCODING": "utf-8"}  # before Python 3.15, Windows has its own
     try:
         proc = subprocess.run(
             [str(Path(sys.executable).with_name("gh-ci")), "watch", "https://github.com/o/r/pull/1", "--interval", "0.01"],
