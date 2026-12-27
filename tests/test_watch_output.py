@@ -6,7 +6,6 @@ from ghci.checks import CheckItem
 from ghci.watch.output import (
     format_event_line,
     format_force_push_line,
-    format_resolution_line,
 )
 from ghci.watch.state import Event
 
@@ -70,11 +69,6 @@ def test_force_push_line():
     assert "13:55:02" in line
     assert "Force-push detected" in line
     assert "abc1234" in line
-
-
-def test_resolution_line_run_in_pr():
-    line = format_resolution_line("Watching run 1234567 (in progress) on PR #123 in owner/repo")
-    assert line == "Watching run 1234567 (in progress) on PR #123 in owner/repo"
 
 
 # Color-aware tests =====

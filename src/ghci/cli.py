@@ -131,7 +131,6 @@ def _do_status(args, *, gh_get, gh_graphql_fn, out, err, palette: Palette) -> in
         return rules
 
     host = host_for_gh(target)
-    from ghci.checks import fetch_pr_meta, fetch_pr_checks
     from ghci.target import PrTarget
 
     items, pr_meta_rest = _fetch_for_status(target, host, gh_get, gh_graphql_fn)

@@ -121,7 +121,6 @@ def run_watch(
             state, ignore_rules=ignore_rules, now=clk.now(),
             stalled_timeout=None,
             awaiting_checks_since=head_since if registers_late else None,
-            timed_out=False,
             palette=p,
         )
         if decision is not None:
@@ -191,7 +190,6 @@ def run_watch(
             state, ignore_rules=ignore_rules, now=clk.now(),
             stalled_timeout=stalled_timeout,
             awaiting_checks_since=head_since if registers_late else None,
-            timed_out=False,
             palette=p,
         )
         if decision is not None:
@@ -405,7 +403,6 @@ def _evaluate_exit(
     now: float,
     stalled_timeout: float | None,
     awaiting_checks_since: float | None,
-    timed_out: bool,
     palette: Palette | None = None,
 ) -> tuple[int, str] | None:
     """Returns (code, summary) if an exit condition fires; else None.

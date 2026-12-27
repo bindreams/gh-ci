@@ -2,12 +2,10 @@ from __future__ import annotations
 
 import io
 import json
-import zipfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-import pytest
 
 from ghci.gh import GhError
 from ghci.ignore import IgnoreRule

@@ -4,7 +4,6 @@ from ghci.checks import CheckItem
 from ghci.ignore import IgnoreRule
 from ghci.watch.state import (
     NOT_STARTED_STATUSES,
-    Event,
     WatchState,
     initial_state,
     stalled_required_keys,

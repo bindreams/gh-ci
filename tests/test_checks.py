@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from ghci.checks import (
-    CheckItem,
     Outcome,
     classify_conclusion,
     fetch_job,

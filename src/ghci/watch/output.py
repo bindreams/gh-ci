@@ -103,8 +103,3 @@ def format_pr_synced_line(
     ts = p.style(_fmt_time(when), dim=True)
     short = new_sha[:7] if new_sha else "?"
     return f"{ts}  PR synced — now watching SHA {short}"
-
-
-def format_resolution_line(text: str) -> str:
-    # No-op for now; provided as a seam in case future work wants to enrich it.
-    return text
