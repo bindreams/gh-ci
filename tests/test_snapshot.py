@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+from pathlib import Path
+
+import graphql
 import pytest
 from answers import check_node, commit_json, job_json, run_json, status_node, suite_node
 
 from ghci.github import GitHubError, GitHubTransientError
-from ghci.snapshot import State, fetch
+from ghci.snapshot import Check, Run, State, fetch
 from ghci.target import JobTarget, PrTarget, RunTarget, WorkflowTarget
 
 PR = PrTarget(owner="o", repo="r", host="github.com", pr_number=1)
@@ -47,7 +50,7 @@ def test_every_page_asks_for_the_same_commit_and_nothing_twice(fake_gh):
     asked = [c["variables"] for c in fake_gh.graphql_calls]
     assert [v["oid"] for v in asked] == ["a1"] * 3
     assert [(v["contexts"], v["contextsAfter"], v["suites"], v["suitesAfter"]) for v in asked] == [
-        (True, None, True, None), (True, "C1", True, "S1"), (True, "C2", False, None)]
+        (True, None, True, None), (True, "C1", True, "S1"), (True, "C2", False, "S1")]
 
 
 def test_run_that_ends_between_two_pages_is_still_unfinished(fake_gh):
@@ -59,6 +62,31 @@ def test_run_that_ends_between_two_pages_is_still_unfinished(fake_gh):
     snapshot = fetch(PR, fake_gh)
     assert [r.state for r in snapshot.runs] == [State.RUNNING]
     assert {c.run for c in snapshot.checks} == set(snapshot.runs)
+
+
+def test_run_first_seen_without_its_job_keeps_that_state(fake_gh):
+    other = suite_node(2, 200)
+    _pr(fake_gh,
+        commit_json([check_node(11, "a", suite=other)],
+                    [suite_node(1, 100, status="IN_PROGRESS", conclusion=None), other], checks_next="C1"),
+        commit_json([check_node(12, "b", suite=suite_node(1, 100))]))
+    assert {r.id: r.state for r in fetch(PR, fake_gh).runs} == {100: State.RUNNING, 200: State.PASSED}
+
+
+def test_another_page_without_its_cursor_is_an_error(fake_gh):
+    answer = commit_json([], [])
+    answer["repository"]["object"]["checkSuites"]["pageInfo"]["hasNextPage"] = True
+    _pr(fake_gh, answer)
+    with pytest.raises(GitHubError, match="endCursor"):
+        fetch(PR, fake_gh)
+
+
+def test_checks_that_vanish_between_two_pages_are_worth_another_try(fake_gh):
+    gone = commit_json()
+    gone["repository"]["object"]["statusCheckRollup"] = None
+    _pr(fake_gh, commit_json([status_node("ci/x", "SUCCESS")], [], checks_next="C1"), gone)
+    with pytest.raises(GitHubTransientError):
+        fetch(PR, fake_gh)
 
 
 def test_run_without_jobs_is_a_run(fake_gh):
@@ -106,6 +134,46 @@ def test_empty_entry_in_a_list_is_an_error(fake_gh, checks, suites):
         fetch(PR, fake_gh)
 
 
+def test_every_field_is_kept_apart(fake_gh):
+    suite = suite_node(1, 100)
+    job = check_node(11, "build", suite=suite) | {"detailsUrl": "U", "startedAt": "S", "completedAt": "E"}
+    status = status_node("ci/x", "ERROR") | {"targetUrl": "T", "createdAt": "C"}
+    _pr(fake_gh, commit_json([job, status], [suite]))
+    run = Run(id=100, workflow_name="CI", url="https://github.com/o/r/actions/runs/100", state=State.PASSED)
+    assert fetch(PR, fake_gh).checks == (
+        Check(id=11, name="build", run=run, status="completed", conclusion="success", state=State.PASSED, url="U",
+              started_at="S", completed_at="E"),
+        Check(id="ci/x", name="ci/x", run=None, status="completed", conclusion="failure", state=State.FAILED, url="T",
+              started_at="C", completed_at=None))
+
+
+def test_query_asks_for_everything_that_is_read(fake_gh):
+    schema = graphql.build_schema((Path(__file__).parent / "github.graphql").read_text())
+    app, suite = suite_node(1), suite_node(2, 100)
+    checks = [check_node(11, suite=suite), check_node(12, "lint", suite=app), status_node("ci/x", "PENDING")]
+    full = commit_json(checks, [app, suite, suite_node(3, 200, workflow="Slow", status="QUEUED", conclusion=None)])
+    full["repository"]["object"]["__typename"] = "Commit"
+    full["repository"]["object"]["statusCheckRollup"]["__typename"] = "StatusCheckRollup"
+
+    class Server:
+        """Gives only what the query selects."""
+        get = staticmethod(fake_gh.get)
+
+        def graphql(self, query, *, host, **variables):
+            def field(source, info, **args):
+                if info.field_name == "repository":
+                    assert (args["owner"], args["name"]) == ("o", "r")
+                if info.field_name == "object":
+                    assert args == {"oid": "a1"}
+                return source.get(info.field_name)
+            result = graphql.graphql_sync(schema, query, full, variable_values=variables, field_resolver=field)
+            assert result.errors is None
+            return result.data
+
+    _pr(fake_gh, full)
+    assert fetch(PR, Server()) == fetch(PR, fake_gh)
+
+
 # States =====
 
 
@@ -122,7 +190,7 @@ def test_empty_entry_in_a_list_is_an_error(fake_gh, checks, suites):
 ])
 def test_job_states(fake_gh, status, conclusion, state):
     fake_gh.set_get("/repos/o/r/actions/runs/1000", run_json())
-    fake_gh.set_get("/repos/o/r/actions/runs/1000/jobs", {"jobs": [job_json(7, status=status, conclusion=conclusion)]})
+    fake_gh.set_get("/repos/o/r/actions/runs/1000/attempts/1/jobs", {"jobs": [job_json(7, status=status, conclusion=conclusion)]})
     [check] = fetch(RUN, fake_gh).checks
     assert (check.state, check.status, check.conclusion) == (state, status, conclusion)
 
@@ -147,7 +215,7 @@ def test_check_of_an_unknown_type_is_unknown(fake_gh):
 
 def test_run_with_its_jobs(fake_gh):
     fake_gh.set_get("/repos/o/r/actions/runs/1000", run_json(status="in_progress", conclusion=None))
-    fake_gh.set_get("/repos/o/r/actions/runs/1000/jobs", {"jobs": [job_json(7), job_json(8, "test")]})
+    fake_gh.set_get("/repos/o/r/actions/runs/1000/attempts/1/jobs", {"jobs": [job_json(7), job_json(8, "test")]})
     snapshot = fetch(RUN, fake_gh)
     assert snapshot.commit == "a1"
     assert [(r.id, r.workflow_name, r.state) for r in snapshot.runs] == [(1000, "CI", State.RUNNING)]
@@ -156,14 +224,32 @@ def test_run_with_its_jobs(fake_gh):
 
 
 def test_earlier_attempt_of_a_run(fake_gh):
-    fake_gh.set_get("/repos/o/r/actions/runs/1000/attempts/2", run_json(conclusion="failure"))
+    fake_gh.set_get("/repos/o/r/actions/runs/1000/attempts/2", run_json(run_attempt=2, conclusion="failure"))
     fake_gh.set_get("/repos/o/r/actions/runs/1000/attempts/2/jobs", {"jobs": [job_json(7, conclusion="failure")]})
     target = RunTarget(owner="o", repo="r", host="github.com", run_id=1000, attempt=2)
-    assert [c.state for c in fetch(target, fake_gh).checks] == [State.FAILED]
+    snapshot = fetch(target, fake_gh)
+    assert [c.state for c in snapshot.checks] == [State.FAILED]
+    assert snapshot.runs[0].url == "https://github.com/o/r/actions/runs/1000/attempts/2"
+
+
+def test_rerun_between_two_requests_does_not_mix_attempts(fake_gh):
+    fake_gh.set_get("/repos/o/r/actions/runs/1000", run_json(conclusion="failure"))
+    fake_gh.set_get("/repos/o/r/actions/runs/1000/jobs", {"jobs": [job_json(8, status="queued", conclusion=None)]})
+    fake_gh.set_get("/repos/o/r/actions/runs/1000/attempts/1/jobs", {"jobs": [job_json(7, conclusion="failure")]})
+    assert [c.id for c in fetch(RUN, fake_gh).checks] == [7]
+
+
+def test_job_belongs_to_its_own_run_and_attempt(fake_gh):
+    # GitHub answers for the job's ID whatever run the URL names.
+    fake_gh.set_get("/repos/o/r/actions/jobs/7", job_json(7, run_id=5, run_attempt=2, conclusion="failure"))
+    fake_gh.set_get("/repos/o/r/actions/runs/5/attempts/2", run_json(5, run_attempt=2, conclusion="failure"))
+    [check] = fetch(JOB, fake_gh).checks
+    assert check.run == Run(id=5, workflow_name="CI", url="https://github.com/o/r/actions/runs/5/attempts/2",
+                            state=State.FAILED)
 
 
 def test_job_does_not_wait_for_the_rest_of_its_run(fake_gh):
-    fake_gh.set_get("/repos/o/r/actions/runs/1000", run_json(status="in_progress", conclusion=None))
+    fake_gh.set_get("/repos/o/r/actions/runs/1000/attempts/1", run_json(status="in_progress", conclusion=None))
     fake_gh.set_get("/repos/o/r/actions/jobs/7", job_json(7))
     snapshot = fetch(JOB, fake_gh)
     assert snapshot.runs == ()
@@ -173,7 +259,7 @@ def test_job_does_not_wait_for_the_rest_of_its_run(fake_gh):
 def test_workflow_shows_the_run_of_the_branch_tip(fake_gh):
     fake_gh.set_get("/repos/o/r/branches/main", {"commit": {"sha": "tip"}})
     fake_gh.set_get("/repos/o/r/actions/workflows/ci.yml/runs", {"workflow_runs": [run_json(sha="tip")]})
-    fake_gh.set_get("/repos/o/r/actions/runs/1000/jobs", {"jobs": [job_json(7)]})
+    fake_gh.set_get("/repos/o/r/actions/runs/1000/attempts/1/jobs", {"jobs": [job_json(7)]})
     snapshot = fetch(WORKFLOW, fake_gh)
     assert (snapshot.commit, [r.id for r in snapshot.runs], [c.id for c in snapshot.checks]) == ("tip", [1000], [7])
 
@@ -185,10 +271,21 @@ def test_workflow_whose_run_does_not_exist_yet(fake_gh):
     assert (snapshot.commit, snapshot.runs, snapshot.checks) == ("tip", (), ())
 
 
+@pytest.mark.parametrize("branch, runs, missing", [
+    ({}, {"workflow_runs": []}, "commit"), ({"commit": {"sha": "tip"}}, {}, "workflow_runs"),
+    ({"commit": {"sha": "tip"}}, {"workflow_runs": None}, "workflow_runs"),
+])
+def test_malformed_workflow_answer_is_named(fake_gh, branch, runs, missing):
+    fake_gh.set_get("/repos/o/r/branches/main", branch)
+    fake_gh.set_get("/repos/o/r/actions/workflows/ci.yml/runs", runs)
+    with pytest.raises(GitHubError, match=missing):
+        fetch(WORKFLOW, fake_gh)
+
+
 def test_requests_go_to_the_targets_host_and_ask_for_full_pages(fake_gh):
     fake_gh.set_get("/repos/o/r/actions/runs/1000", run_json())
-    fake_gh.set_get("/repos/o/r/actions/runs/1000/jobs", {"jobs": []})
+    fake_gh.set_get("/repos/o/r/actions/runs/1000/attempts/1/jobs", {"jobs": []})
     fetch(RunTarget(owner="o", repo="r", host="git.corp", run_id=1000), fake_gh)
     assert {c["host"] for c in fake_gh.get_calls} == {"git.corp"}
     assert fake_gh.get_calls[-1] == {
-        "path": "/repos/o/r/actions/runs/1000/jobs?per_page=100", "host": "git.corp", "paginate": True}
+        "path": "/repos/o/r/actions/runs/1000/attempts/1/jobs?per_page=100", "host": "git.corp", "paginate": True}

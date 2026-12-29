@@ -6,7 +6,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from answers import check_node, commit_json, job_json, run_json, suite_node
+from answers import check_node, commit_json, job_json, run_json, status_node, suite_node
 
 from ghci.ignore import IgnoreRule
 from ghci.logs import run_logs
@@ -27,10 +27,10 @@ def test_job_target_downloads_one_log(fake_gh, tmp_path):
         "/repos/o/r/actions/jobs/55",
         {"id": 55, "name": "Build", "status": "completed", "conclusion": "success",
          "started_at": "2026-05-25T14:00:00Z", "completed_at": "2026-05-25T14:25:00Z",
-         "html_url": "u", "run_id": 1000},
+         "html_url": "u", "run_id": 1000, "run_attempt": 1},
     )
     fake_gh.set_get(
-        "/repos/o/r/actions/runs/1000",
+        "/repos/o/r/actions/runs/1000/attempts/1",
         run_json(),
     )
     dl = fake_gh.downloads
@@ -64,10 +64,10 @@ def test_manifest_schema(fake_gh, tmp_path):
     fake_gh.set_get(
         "/repos/o/r/actions/jobs/55",
         {"id": 55, "name": "Build", "status": "completed", "conclusion": "success",
-         "started_at": "S", "completed_at": "E", "html_url": "u", "run_id": 1000},
+         "started_at": "S", "completed_at": "E", "html_url": "u", "run_id": 1000, "run_attempt": 1},
     )
     fake_gh.set_get(
-        "/repos/o/r/actions/runs/1000",
+        "/repos/o/r/actions/runs/1000/attempts/1",
         run_json(),
     )
     dl = fake_gh.downloads
@@ -97,6 +97,8 @@ def test_manifest_schema(fake_gh, tmp_path):
     assert j["name"] == "Build"
     assert j["status"] == "completed"
     assert j["conclusion"] == "success"
+    assert (j["started_at"], j["completed_at"], j["url"]) == ("S", "E", "u")
+    assert manifest["run_url"] == "https://github.com/o/r/actions/runs/1000/attempts/1"
     assert j["log_file"] == "55-Build.log"
     assert j["partial"] is False
     assert j["truncated"] is False
@@ -116,10 +118,10 @@ def test_manifest_fetched_at_utc_converts_aware_datetime(fake_gh, tmp_path):
     fake_gh.set_get(
         "/repos/o/r/actions/jobs/55",
         {"id": 55, "name": "Build", "status": "completed", "conclusion": "success",
-         "started_at": "S", "completed_at": "E", "html_url": "u", "run_id": 1000},
+         "started_at": "S", "completed_at": "E", "html_url": "u", "run_id": 1000, "run_attempt": 1},
     )
     fake_gh.set_get(
-        "/repos/o/r/actions/runs/1000",
+        "/repos/o/r/actions/runs/1000/attempts/1",
         run_json(),
     )
     dl = fake_gh.downloads
@@ -155,12 +157,12 @@ def test_run_target_failed_only(fake_gh, tmp_path):
         run_json(),
     )
     fake_gh.set_get(
-        "/repos/o/r/actions/runs/1000/jobs",
+        "/repos/o/r/actions/runs/1000/attempts/1/jobs",
         {"jobs": [
             {"id": 1, "name": "lint", "status": "completed", "conclusion": "success",
-             "started_at": "S", "completed_at": "E", "html_url": "u", "run_id": 1000},
+             "started_at": "S", "completed_at": "E", "html_url": "u", "run_id": 1000, "run_attempt": 1},
             {"id": 2, "name": "build", "status": "completed", "conclusion": "failure",
-             "started_at": "S", "completed_at": "E", "html_url": "u", "run_id": 1000},
+             "started_at": "S", "completed_at": "E", "html_url": "u", "run_id": 1000, "run_attempt": 1},
         ]},
     )
     dl = fake_gh.downloads
@@ -194,10 +196,10 @@ def test_in_progress_job_writes_partial(fake_gh, tmp_path):
         run_json(),
     )
     fake_gh.set_get(
-        "/repos/o/r/actions/runs/1000/jobs",
+        "/repos/o/r/actions/runs/1000/attempts/1/jobs",
         {"jobs": [
             {"id": 99, "name": "build", "status": "in_progress", "conclusion": None,
-             "started_at": "S", "completed_at": None, "html_url": "u", "run_id": 1000},
+             "started_at": "S", "completed_at": None, "html_url": "u", "run_id": 1000, "run_attempt": 1},
         ]},
     )
     dl = fake_gh.downloads
@@ -224,10 +226,10 @@ def test_404_records_no_file(fake_gh, tmp_path):
         run_json(),
     )
     fake_gh.set_get(
-        "/repos/o/r/actions/runs/1000/jobs",
+        "/repos/o/r/actions/runs/1000/attempts/1/jobs",
         {"jobs": [
             {"id": 99, "name": "queued-job", "status": "queued", "conclusion": None,
-             "started_at": None, "completed_at": None, "html_url": "u", "run_id": 1000},
+             "started_at": None, "completed_at": None, "html_url": "u", "run_id": 1000, "run_attempt": 1},
         ]},
     )
     dl = fake_gh.downloads
@@ -259,10 +261,10 @@ def test_truncated_download_leaves_tmp(fake_gh, tmp_path):
         run_json(),
     )
     fake_gh.set_get(
-        "/repos/o/r/actions/runs/1000/jobs",
+        "/repos/o/r/actions/runs/1000/attempts/1/jobs",
         {"jobs": [
             {"id": 7, "name": "broken", "status": "completed", "conclusion": "success",
-             "started_at": "S", "completed_at": "E", "html_url": "u", "run_id": 1000},
+             "started_at": "S", "completed_at": "E", "html_url": "u", "run_id": 1000, "run_attempt": 1},
         ]},
     )
     dl = fake_gh.downloads
@@ -297,10 +299,10 @@ def test_ignore_workflow_filters_jobs(fake_gh, tmp_path):
         run_json(name="Lint"),
     )
     fake_gh.set_get(
-        "/repos/o/r/actions/runs/1000/jobs",
+        "/repos/o/r/actions/runs/1000/attempts/1/jobs",
         {"jobs": [
             {"id": 1, "name": "lint", "status": "completed", "conclusion": "success",
-             "started_at": "S", "completed_at": "E", "html_url": "u", "run_id": 1000},
+             "started_at": "S", "completed_at": "E", "html_url": "u", "run_id": 1000, "run_attempt": 1},
         ]},
     )
 
@@ -325,12 +327,12 @@ def test_ignore_job_filters_one(fake_gh, tmp_path):
         run_json(),
     )
     fake_gh.set_get(
-        "/repos/o/r/actions/runs/1000/jobs",
+        "/repos/o/r/actions/runs/1000/attempts/1/jobs",
         {"jobs": [
             {"id": 1, "name": "lint", "status": "completed", "conclusion": "success",
-             "started_at": "S", "completed_at": "E", "html_url": "u", "run_id": 1000},
+             "started_at": "S", "completed_at": "E", "html_url": "u", "run_id": 1000, "run_attempt": 1},
             {"id": 2, "name": "build", "status": "completed", "conclusion": "success",
-             "started_at": "S", "completed_at": "E", "html_url": "u", "run_id": 1000},
+             "started_at": "S", "completed_at": "E", "html_url": "u", "run_id": 1000, "run_attempt": 1},
         ]},
     )
     dl = fake_gh.downloads
@@ -360,11 +362,11 @@ def test_filename_sanitization(fake_gh, tmp_path):
         run_json(),
     )
     fake_gh.set_get(
-        "/repos/o/r/actions/runs/1000/jobs",
+        "/repos/o/r/actions/runs/1000/attempts/1/jobs",
         {"jobs": [
             {"id": 1, "name": "test (3.11, ubuntu-latest)",
              "status": "completed", "conclusion": "success",
-             "started_at": "S", "completed_at": "E", "html_url": "u", "run_id": 1000},
+             "started_at": "S", "completed_at": "E", "html_url": "u", "run_id": 1000, "run_attempt": 1},
         ]},
     )
     dl = fake_gh.downloads
@@ -397,11 +399,14 @@ def _pr_logs(fake_gh, tmp_path, **options) -> int:
 
 def test_pr_logs_are_kept_by_run(fake_gh, tmp_path):
     ci, docs = suite_node(1, 999), suite_node(2, 1001, workflow="Docs")
-    _pr_with(fake_gh, [check_node(77, "build", suite=ci), check_node(78, "build", suite=docs, conclusion="FAILURE")],
-             [ci, docs])
+    _pr_with(fake_gh, [check_node(77, "build", suite=ci), check_node(78, "build", suite=docs, conclusion="FAILURE"),
+                       check_node(79, "test", suite=ci)], [ci, docs])
+    fake_gh.downloads.set_ok("/repos/o/r/actions/jobs/79/logs", b"test log")
     fake_gh.downloads.set_ok("/repos/o/r/actions/jobs/77/logs", b"ci log")
     fake_gh.downloads.set_ok("/repos/o/r/actions/jobs/78/logs", b"docs log")
-    assert _pr_logs(fake_gh, tmp_path) == 0
+    err = io.StringIO()
+    assert _pr_logs(fake_gh, tmp_path, stderr=err) == 0
+    assert err.getvalue().startswith("Resolved target to runs 999, 1001 (3 jobs) in o/r\n")
     ci_dir, docs_dir = (tmp_path / f"gh-ci-{run}-2026-05-25T14-30-00Z" for run in (999, 1001))
     assert (ci_dir / "77-build.log").read_bytes() == b"ci log"
     assert (docs_dir / "78-build.log").read_bytes() == b"docs log"
@@ -426,14 +431,15 @@ def test_pr_logs_leave_out_ignored_jobs(fake_gh, tmp_path, rule, names):
     assert {p.stem.split("-", 1)[1] for p in tmp_path.glob("*/*.log")} == names
 
 
-def test_failed_only_includes_cancelled_jobs(fake_gh, tmp_path):
+def test_failed_only_includes_jobs_that_did_not_succeed_for_sure(fake_gh, tmp_path):
     ci = suite_node(1, 999, conclusion="FAILURE")
     _pr_with(fake_gh, [check_node(1, "a", suite=ci), check_node(2, "b", suite=ci, conclusion="CANCELLED"),
-                       check_node(3, "c", suite=ci, conclusion="TIMED_OUT")], [ci])
-    for job in (2, 3):
+                       check_node(3, "c", suite=ci, conclusion="TIMED_OUT"),
+                       check_node(4, "d", suite=ci, conclusion="NEW_WORD")], [ci])
+    for job in (2, 3, 4):
         fake_gh.downloads.set_ok(f"/repos/o/r/actions/jobs/{job}/logs", b"log")
     assert _pr_logs(fake_gh, tmp_path, failed_only=True) == 0
-    assert {p.name for p in tmp_path.glob("*/*.log")} == {"2-b.log", "3-c.log"}
+    assert {p.name for p in tmp_path.glob("*/*.log")} == {"2-b.log", "3-c.log", "4-d.log"}
 
 
 def test_logs_of_an_earlier_attempt(fake_gh, tmp_path):
@@ -463,20 +469,20 @@ def test_final_summary_counts_partials_in_written(fake_gh, tmp_path):
         run_json(),
     )
     fake_gh.set_get(
-        "/repos/o/r/actions/runs/1000/jobs",
+        "/repos/o/r/actions/runs/1000/attempts/1/jobs",
         {"jobs": [
             {"id": 1, "name": "complete-job", "status": "completed",
              "conclusion": "success", "started_at": "S", "completed_at": "E",
-             "html_url": "u", "run_id": 1000},
+             "html_url": "u", "run_id": 1000, "run_attempt": 1},
             {"id": 2, "name": "in-progress-a", "status": "in_progress",
              "conclusion": None, "started_at": "S", "completed_at": None,
-             "html_url": "u", "run_id": 1000},
+             "html_url": "u", "run_id": 1000, "run_attempt": 1},
             {"id": 3, "name": "in-progress-b", "status": "in_progress",
              "conclusion": None, "started_at": "S", "completed_at": None,
-             "html_url": "u", "run_id": 1000},
+             "html_url": "u", "run_id": 1000, "run_attempt": 1},
             {"id": 4, "name": "queued-job", "status": "queued",
              "conclusion": None, "started_at": None, "completed_at": None,
-             "html_url": "u", "run_id": 1000},
+             "html_url": "u", "run_id": 1000, "run_attempt": 1},
         ]},
     )
     dl = fake_gh.downloads
@@ -511,10 +517,10 @@ def test_output_dir_mkdir_p(fake_gh, tmp_path):
     fake_gh.set_get(
         "/repos/o/r/actions/jobs/1",
         {"id": 1, "name": "Build", "status": "completed", "conclusion": "success",
-         "started_at": "S", "completed_at": "E", "html_url": "u", "run_id": 1000},
+         "started_at": "S", "completed_at": "E", "html_url": "u", "run_id": 1000, "run_attempt": 1},
     )
     fake_gh.set_get(
-        "/repos/o/r/actions/runs/1000",
+        "/repos/o/r/actions/runs/1000/attempts/1",
         run_json(),
     )
     dl = fake_gh.downloads
@@ -547,7 +553,7 @@ def _run_log_job(job_id: int, status="completed", conclusion="success") -> dict:
 def test_logs_summary_green_when_logs_written_no_errors(fake_gh, tmp_path):
     fake_gh.set_get("/repos/o/r/actions/runs/1000",
                     run_json())
-    fake_gh.set_get("/repos/o/r/actions/runs/1000/jobs",
+    fake_gh.set_get("/repos/o/r/actions/runs/1000/attempts/1/jobs",
                     {"jobs": [_run_log_job(1)]})
     dl = fake_gh.downloads
     dl.set_ok("/repos/o/r/actions/jobs/1/logs", b"log")
@@ -567,7 +573,7 @@ def test_logs_summary_green_when_logs_written_no_errors(fake_gh, tmp_path):
 def test_logs_summary_yellow_when_zero_logs_written(fake_gh, tmp_path):
     fake_gh.set_get("/repos/o/r/actions/runs/1000",
                     run_json())
-    fake_gh.set_get("/repos/o/r/actions/runs/1000/jobs", {"jobs": []})
+    fake_gh.set_get("/repos/o/r/actions/runs/1000/attempts/1/jobs", {"jobs": []})
     err = io.StringIO()
     code = run_logs(
         target=RunTarget(owner="o", repo="r", host="github.com", run_id=1000),
@@ -584,7 +590,7 @@ def test_logs_summary_yellow_when_zero_logs_written(fake_gh, tmp_path):
 def test_logs_summary_red_when_gh_error(fake_gh, tmp_path):
     fake_gh.set_get("/repos/o/r/actions/runs/1000",
                     run_json())
-    fake_gh.set_get("/repos/o/r/actions/runs/1000/jobs",
+    fake_gh.set_get("/repos/o/r/actions/runs/1000/attempts/1/jobs",
                     {"jobs": [_run_log_job(1)]})
     dl = fake_gh.downloads
     dl.set_error("/repos/o/r/actions/jobs/1/logs", "boom")
@@ -605,7 +611,7 @@ def test_logs_summary_byte_identical_when_palette_disabled(fake_gh, tmp_path):
     """Regression guard for the exact 'Wrote N logs (...)' string."""
     fake_gh.set_get("/repos/o/r/actions/runs/1000",
                     run_json())
-    fake_gh.set_get("/repos/o/r/actions/runs/1000/jobs",
+    fake_gh.set_get("/repos/o/r/actions/runs/1000/attempts/1/jobs",
                     {"jobs": [_run_log_job(1)]})
     dl = fake_gh.downloads
     dl.set_ok("/repos/o/r/actions/jobs/1/logs", b"log")
@@ -623,7 +629,7 @@ def test_logs_summary_byte_identical_when_palette_disabled(fake_gh, tmp_path):
 def test_resolved_target_line_dimmed_when_palette_enabled(fake_gh, tmp_path):
     fake_gh.set_get("/repos/o/r/actions/runs/1000",
                     run_json())
-    fake_gh.set_get("/repos/o/r/actions/runs/1000/jobs",
+    fake_gh.set_get("/repos/o/r/actions/runs/1000/attempts/1/jobs",
                     {"jobs": [_run_log_job(1)]})
     dl = fake_gh.downloads
     dl.set_ok("/repos/o/r/actions/jobs/1/logs", b"log")
@@ -651,6 +657,27 @@ def test_output_dir_error_red_when_palette_enabled(tmp_path):
 # PR target — suite placeholder exclusion =====
 
 
+def test_pr_without_jobs_has_no_logs(fake_gh, tmp_path):
+    _pr_with(fake_gh, [status_node("ci/x", "SUCCESS")], [suite_node(2, 200, status="QUEUED", conclusion=None)])
+    err = io.StringIO()
+    assert _pr_logs(fake_gh, tmp_path, stderr=err) == 0
+    assert err.getvalue() == "No matching runs to download logs for.\n"
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_downloads_of_one_run_in_the_same_second_keep_apart(fake_gh, tmp_path):
+    for attempt in (1, 2, 3):
+        run = f"/repos/o/r/actions/runs/1000/attempts/{attempt}"
+        fake_gh.set_get(run, run_json(run_attempt=attempt))
+        fake_gh.set_get(f"{run}/jobs", {"jobs": [job_json(attempt)]})
+        fake_gh.downloads.set_ok(f"/repos/o/r/actions/jobs/{attempt}/logs", b"log")
+        target = RunTarget(owner="o", repo="r", host="github.com", run_id=1000, attempt=attempt)
+        assert _pr_logs(fake_gh, tmp_path, target=target) == 0
+    found = {d.name: [j["job_id"] for j in json.loads((d / "manifest.json").read_text())["jobs"]] for d in tmp_path.iterdir()}
+    name = "gh-ci-1000-2026-05-25T14-30-00Z"
+    assert found == {name: [1], f"{name}-2": [2], f"{name}-3": [3]}
+
+
 def test_pr_run_without_jobs_is_left_out(fake_gh, tmp_path):
     ci = suite_node(1, 999)
     _pr_with(fake_gh, [check_node(77, suite=ci)], [ci, suite_node(2, 200, status="QUEUED", conclusion=None)])
@@ -661,7 +688,7 @@ def test_pr_run_without_jobs_is_left_out(fake_gh, tmp_path):
 
 def test_broken_off_log_of_a_running_job_is_partial_and_truncated(fake_gh, tmp_path):
     fake_gh.set_get("/repos/o/r/actions/runs/1000", run_json())
-    fake_gh.set_get("/repos/o/r/actions/runs/1000/jobs", {"jobs": [_run_log_job(7, status="in_progress", conclusion=None)]})
+    fake_gh.set_get("/repos/o/r/actions/runs/1000/attempts/1/jobs", {"jobs": [_run_log_job(7, status="in_progress", conclusion=None)]})
     dl = fake_gh.downloads
     dl.set_error("/repos/o/r/actions/jobs/7/logs", "connection lost", bytes_written=42)
     code = run_logs(

@@ -1,0 +1,28 @@
+# The part of GitHub's schema that gh-ci's queries use: https://docs.github.com/public/fpt/schema.docs.graphql
+scalar GitObjectID
+scalar URI
+scalar DateTime
+
+type Query { repository(owner: String!, name: String!, followRenames: Boolean = true): Repository }
+type Repository { object(expression: String, oid: GitObjectID): GitObject }
+interface GitObject { oid: GitObjectID! }
+type Commit implements GitObject {
+  oid: GitObjectID!
+  statusCheckRollup: StatusCheckRollup
+  checkSuites(after: String, before: String, first: Int, last: Int): CheckSuiteConnection
+}
+type PageInfo { endCursor: String hasNextPage: Boolean! hasPreviousPage: Boolean! startCursor: String }
+type StatusCheckRollup {
+  contexts(after: String, before: String, first: Int, last: Int): StatusCheckRollupContextConnection!
+}
+type StatusCheckRollupContextConnection { nodes: [StatusCheckRollupContext] pageInfo: PageInfo! }
+union StatusCheckRollupContext = CheckRun | StatusContext
+type CheckRun {
+  databaseId: Int name: String! status: String! conclusion: String detailsUrl: URI
+  startedAt: DateTime completedAt: DateTime checkSuite: CheckSuite!
+}
+type StatusContext { context: String! state: String! targetUrl: URI createdAt: DateTime! }
+type CheckSuiteConnection { nodes: [CheckSuite] pageInfo: PageInfo! }
+type CheckSuite { databaseId: Int status: String! conclusion: String workflowRun: WorkflowRun }
+type WorkflowRun { databaseId: Int url: URI! workflow: Workflow! }
+type Workflow { name: String! }

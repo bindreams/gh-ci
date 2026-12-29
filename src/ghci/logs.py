@@ -59,7 +59,6 @@ def run_logs(
         print(p.style("No matching runs to download logs for.", color="yellow"), file=err)
         return 0
 
-    # Print resolution line (dim).
     resolved = (
         f"Resolved target to "
         f"{'run' if len(runs) == 1 else 'runs'} "
@@ -74,10 +73,9 @@ def run_logs(
 
     for run in runs:
         wanted = [job for job in jobs if job.run == run and not ignored(job, ignore_rules)
-                  and (not failed_only or job.state in (State.FAILED, State.CANCELLED))]
+                  and (not failed_only or job.state in (State.FAILED, State.CANCELLED, State.UNKNOWN))]
 
-        run_dir = out_dir / _run_subdir_name(run.id, nowdt)
-        run_dir.mkdir(parents=True, exist_ok=True)
+        run_dir = _make_run_dir(out_dir / _run_subdir_name(run.id, nowdt))
 
         manifest_jobs: list[dict] = []
         for job in wanted:
@@ -213,12 +211,7 @@ def _resolve_output_dir(
 
 
 def _to_utc(when: datetime) -> datetime:
-    """Normalize a datetime to tz-aware UTC.
-
-    Naive datetimes are assumed to be UTC (matching how the rest of this
-    module passes around `datetime.now(timezone.utc)`). Aware datetimes are
-    converted to UTC.
-    """
+    """`when` in UTC; a naive one is taken to be UTC already."""
     when_utc = when if when.tzinfo else when.replace(tzinfo=timezone.utc)
     return when_utc.astimezone(timezone.utc)
 
@@ -226,6 +219,18 @@ def _to_utc(when: datetime) -> datetime:
 def _format_utc(when: datetime) -> str:
     """Format `when` as an ISO-8601 UTC string with a trailing 'Z'."""
     return _to_utc(when).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _make_run_dir(wanted: Path) -> Path:
+    """A new directory: another download of the same run may have started in the same second."""
+    path, copy = wanted, 1
+    while True:
+        try:
+            path.mkdir()
+            return path
+        except FileExistsError:
+            copy += 1
+            path = wanted.with_name(f"{wanted.name}-{copy}")
 
 
 def _run_subdir_name(run_id: int, when: datetime) -> str:

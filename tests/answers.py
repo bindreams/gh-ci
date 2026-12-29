@@ -1,4 +1,4 @@
-"""GitHub's answers, with the fields gh-ci reads. Shapes as measured against the real API."""
+"""GitHub's answers, with the fields gh-ci reads."""
 from __future__ import annotations
 
 from typing import Any
@@ -7,13 +7,15 @@ from typing import Any
 def run_json(run_id: int = 1000, *, name: str | None = "CI", sha: str = "a1", status: str = "completed",
              conclusion: str | None = "success", repo: str = "o/r", **more: Any) -> dict:
     return {"id": run_id, "name": name, "head_sha": sha, "status": status, "conclusion": conclusion,
+            "run_attempt": 1,
             "html_url": f"https://github.com/{repo}/actions/runs/{run_id}", "head_repository": {"full_name": repo}, **more}
 
 
 def job_json(job_id: int, name: str = "build", *, run_id: int = 1000, status: str = "completed",
              conclusion: str | None = "success", **more: Any) -> dict:
-    return {"id": job_id, "name": name, "run_id": run_id, "status": status, "conclusion": conclusion,
-            "started_at": "S", "completed_at": "E", "html_url": "u", **more}
+    return {"id": job_id, "name": name, "run_id": run_id, "run_attempt": 1, "status": status,
+            "conclusion": conclusion,
+            "started_at": "S", "completed_at": "E", "html_url": f"job {job_id}", **more}
 
 
 def suite_node(suite_id: int, run_id: int | None = None, *, workflow: str = "CI", status: str = "COMPLETED",

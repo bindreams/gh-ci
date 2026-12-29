@@ -26,6 +26,7 @@ packages = ["src/ghci"]
 
 [dependency-groups]
 dev = [
+    "graphql-core>=3.2",
     "pytest>=8.0",
     "trustme>=1.2.1",
 ]

@@ -10,7 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from answers import check_node, commit_json, run_json, suite_node
+from answers import check_node, commit_json, job_json, run_json, suite_node
 
 from ghci.cli import ExitCode, main
 from ghci.clock import FakeClock
@@ -133,10 +133,10 @@ def test_logs_writes_to_output_dir(fake_gh, tmp_path):
     fake_gh.set_get(
         "/repos/o/r/actions/jobs/1",
         {"id": 1, "name": "Build", "status": "completed", "conclusion": "success",
-         "started_at": "S", "completed_at": "E", "html_url": "u", "run_id": 100},
+         "started_at": "S", "completed_at": "E", "html_url": "u", "run_id": 100, "run_attempt": 1},
     )
     fake_gh.set_get(
-        "/repos/o/r/actions/runs/100",
+        "/repos/o/r/actions/runs/100/attempts/1",
         run_json(100),
     )
 
@@ -237,9 +237,8 @@ def _set_tip_run_and_newer_fork_run(fake_gh):
     fake_gh.set_get("/repos/o/r/actions/runs/9/jobs", {"jobs": [
         {"id": 90, "name": "test", "status": "completed", "conclusion": "failure",
          "html_url": "u", "run_id": 9}]})
-    fake_gh.set_get("/repos/o/r/actions/runs/5/jobs", {"jobs": [
-        {"id": 50, "name": "test", "status": "completed", "conclusion": "success",
-         "html_url": "u", "run_id": 5}]})
+    for jobs in ("/repos/o/r/actions/runs/5/jobs", "/repos/o/r/actions/runs/5/attempts/1/jobs"):
+        fake_gh.set_get(jobs, {"jobs": [job_json(50, "test", run_id=5)]})
 
 
 def test_status_workflow_without_tip_run_exits_2(fake_gh):
@@ -455,13 +454,14 @@ def test_missing_file_of_our_own_is_not_blamed_on_gh(fake_gh):
 @pytest.mark.parametrize("path", ["pull/1", "actions/runs/5", "actions/runs/5/job/1", "actions/workflows/ci.yml"])
 def test_every_request_goes_to_the_targets_host(fake_gh, tmp_path, command, path):
     run = run_json(5)
-    job = {"id": 1, "run_id": 5, "name": "build", "status": "completed", "conclusion": "success"}
+    job = job_json(1, run_id=5)
     fake_gh.set_get("/repos/o/r", {"default_branch": "main"})
     fake_gh.set_get("/repos/o/r/pulls/1", {"state": "open", "mergeable": True, "mergeable_state": "clean", "head": {"sha": "a"}})
     fake_gh.set_get("/repos/o/r/branches/main", {"commit": {"sha": "a"}})
     fake_gh.set_get("/repos/o/r/actions/workflows/ci.yml/runs", {"workflow_runs": [run]})
-    fake_gh.set_get("/repos/o/r/actions/runs/5", run)
-    fake_gh.set_get("/repos/o/r/actions/runs/5/jobs", {"jobs": [job]})
+    for path_of_run in ("/repos/o/r/actions/runs/5", "/repos/o/r/actions/runs/5/attempts/1"):
+        fake_gh.set_get(path_of_run, run)
+        fake_gh.set_get(f"{path_of_run}/jobs", {"jobs": [job]})
     fake_gh.set_get("/repos/o/r/actions/jobs/1", job)
     suite = suite_node(1, 5)
     fake_gh.queue_graphql(commit_json([check_node(1, suite=suite)], [suite]) if command == "logs" else {"repository": {"pullRequest": {
