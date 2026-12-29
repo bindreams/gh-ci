@@ -7,8 +7,10 @@ import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+from answers import check_node, commit_json, run_json, suite_node
 
 from ghci.cli import ExitCode, main
 from ghci.clock import FakeClock
@@ -19,13 +21,13 @@ from ghci.github import GitHubTransientError
 
 
 def test_help_exits_0(fake_gh, capsys):
-    code = main(["--help"], gh_get=fake_gh.gh_get, gh_graphql_fn=fake_gh.gh_graphql)
+    code = main(["--help"], client=fake_gh)
     assert code == 0
 
 
 def test_no_subcommand_exits_0(fake_gh):
     err = io.StringIO()
-    code = main([], gh_get=fake_gh.gh_get, gh_graphql_fn=fake_gh.gh_graphql, stderr=err)
+    code = main([], client=fake_gh, stderr=err)
     assert code == 0
     assert "status" in err.getvalue() and "watch" in err.getvalue() and "logs" in err.getvalue()
 
@@ -36,7 +38,7 @@ def test_no_subcommand_exits_0(fake_gh):
 def test_bad_target_exits_2(fake_gh):
     err = io.StringIO()
     code = main(["status", "not a url"],
-                 gh_get=fake_gh.gh_get, gh_graphql_fn=fake_gh.gh_graphql,
+                 client=fake_gh,
                  stderr=err)
     assert code == 2
     assert "not a url" in err.getvalue() or "supported" in err.getvalue().lower()
@@ -45,7 +47,7 @@ def test_bad_target_exits_2(fake_gh):
 def test_bad_ignore_exits_2(fake_gh):
     err = io.StringIO()
     code = main(["status", "https://github.com/o/r/pull/1", "--ignore", "foo"],
-                 gh_get=fake_gh.gh_get, gh_graphql_fn=fake_gh.gh_graphql,
+                 client=fake_gh,
                  stderr=err)
     assert code == 2
     assert "ignore" in err.getvalue().lower()
@@ -54,7 +56,7 @@ def test_bad_ignore_exits_2(fake_gh):
 def test_bad_timeout_exits_2(fake_gh):
     err = io.StringIO()
     code = main(["watch", "https://github.com/o/r/pull/1", "--timeout", "garbage"],
-                 gh_get=fake_gh.gh_get, gh_graphql_fn=fake_gh.gh_graphql,
+                 client=fake_gh,
                  stderr=err)
     assert code == 2
     assert "garbage" in err.getvalue() or "duration" in err.getvalue().lower()
@@ -63,7 +65,7 @@ def test_bad_timeout_exits_2(fake_gh):
 def test_invalid_subcommand_exits_2(fake_gh):
     err = io.StringIO()
     code = main(["bogus"],
-                 gh_get=fake_gh.gh_get, gh_graphql_fn=fake_gh.gh_graphql,
+                 client=fake_gh,
                  stderr=err)
     assert code == 2
 
@@ -100,7 +102,7 @@ def test_status_green_pr_exits_0(fake_gh):
     })
     out = io.StringIO()
     code = main(["status", "https://github.com/o/r/pull/1"],
-                 gh_get=fake_gh.gh_get, gh_graphql_fn=fake_gh.gh_graphql,
+                 client=fake_gh,
                  stdout=out)
     assert code == 0
     assert "Passed: lint" in out.getvalue()
@@ -118,7 +120,7 @@ def test_status_dirty_pr_exits_4(fake_gh):
     })
     out = io.StringIO()
     code = main(["status", "https://github.com/o/r/pull/1"],
-                 gh_get=fake_gh.gh_get, gh_graphql_fn=fake_gh.gh_graphql,
+                 client=fake_gh,
                  stdout=out)
     assert code == 4
     assert "conflict" in out.getvalue().lower()
@@ -135,7 +137,7 @@ def test_logs_writes_to_output_dir(fake_gh, tmp_path):
     )
     fake_gh.set_get(
         "/repos/o/r/actions/runs/100",
-        {"id": 100, "name": "CI", "status": "completed", "html_url": "u"},
+        run_json(100),
     )
 
     def fake_download(path, dest, *, host=None):
@@ -145,9 +147,7 @@ def test_logs_writes_to_output_dir(fake_gh, tmp_path):
     code = main(
         ["logs", "https://github.com/o/r/actions/runs/100/job/1",
          "--output-dir", str(tmp_path)],
-        gh_get=fake_gh.gh_get,
-        gh_graphql_fn=fake_gh.gh_graphql,
-        gh_download_fn=fake_download,
+        client=SimpleNamespace(get=fake_gh.get, graphql=fake_gh.graphql, download=fake_download),
     )
     assert code == 0
     subdirs = list(tmp_path.iterdir())
@@ -165,7 +165,7 @@ def test_gh_error_exits_6(fake_gh):
 
     err = io.StringIO()
     code = main(["status", "https://github.com/o/r/pull/1"],
-                 gh_get=gh_get, gh_graphql_fn=fake_gh.gh_graphql,
+                 client=SimpleNamespace(get=gh_get, graphql=fake_gh.graphql),
                  stderr=err)
     assert code == 6
     assert "401" in err.getvalue()
@@ -180,7 +180,7 @@ def test_sigint_exits_130(fake_gh):
 
     err = io.StringIO()
     code = main(["status", "https://github.com/o/r/pull/1"],
-                 gh_get=gh_get, gh_graphql_fn=fake_gh.gh_graphql,
+                 client=SimpleNamespace(get=gh_get, graphql=fake_gh.graphql),
                  stderr=err)
     assert code == 130
     assert "Interrupted" in err.getvalue()
@@ -194,7 +194,7 @@ def _status_run_without_jobs(fake_gh, run):
     fake_gh.set_get("/repos/o/r/actions/runs/100/jobs", {"jobs": []})
     out = io.StringIO()
     code = main(["status", "https://github.com/o/r/actions/runs/100"],
-                 gh_get=fake_gh.gh_get, gh_graphql_fn=fake_gh.gh_graphql,
+                 client=fake_gh,
                  stdout=out, stderr=io.StringIO())
     return code, out.getvalue()
 
@@ -231,10 +231,8 @@ def _set_tip_run_and_newer_fork_run(fake_gh):
     fake_gh.set_get("/repos/o/r", {"default_branch": "main"})
     fake_gh.set_get("/repos/o/r/branches/main", {"commit": {"sha": "tip1"}})
     fake_gh.set_get(f"{_WF_RUNS}?branch=main&head_sha=tip1&per_page=100", {"workflow_runs": [
-        {"id": 9, "name": "CI", "head_repository": {"full_name": "someone/r"},
-         "head_sha": "tip1", "html_url": "u"},
-        {"id": 5, "name": "CI", "head_repository": {"full_name": "o/r"},
-         "head_sha": "tip1", "html_url": "u"},
+        run_json(9, sha="tip1", repo="someone/r", conclusion="failure"),
+        run_json(5, sha="tip1"),
     ]})
     fake_gh.set_get("/repos/o/r/actions/runs/9/jobs", {"jobs": [
         {"id": 90, "name": "test", "status": "completed", "conclusion": "failure",
@@ -249,7 +247,7 @@ def test_status_workflow_without_tip_run_exits_2(fake_gh):
     err = io.StringIO()
     code = main(
         ["status", "https://github.com/o/r/actions/workflows/ci.yml"],
-        gh_get=fake_gh.gh_get, gh_graphql_fn=fake_gh.gh_graphql,
+        client=fake_gh,
         stdout=io.StringIO(), stderr=err,
     )
     assert code == 2
@@ -263,7 +261,7 @@ def test_status_workflow_uses_tip_run_not_newest_fork_run(fake_gh):
     out = io.StringIO()
     code = main(
         ["status", "https://github.com/o/r/actions/workflows/ci.yml"],
-        gh_get=fake_gh.gh_get, gh_graphql_fn=fake_gh.gh_graphql,
+        client=fake_gh,
         stdout=out, stderr=io.StringIO(),
     )
     assert code == 0
@@ -280,8 +278,7 @@ def test_logs_workflow_without_tip_run_exits_2(fake_gh, tmp_path):
     code = main(
         ["logs", "https://github.com/o/r/actions/workflows/ci.yml",
          "--output-dir", str(tmp_path)],
-        gh_get=fake_gh.gh_get, gh_graphql_fn=fake_gh.gh_graphql,
-        gh_download_fn=fake_download, stderr=err,
+        client=SimpleNamespace(get=fake_gh.get, graphql=fake_gh.graphql, download=fake_download), stderr=err,
     )
     assert code == 2
     assert "no run yet" in err.getvalue().lower()
@@ -300,8 +297,7 @@ def test_logs_workflow_downloads_tip_run_not_newest_fork_run(fake_gh, tmp_path):
     code = main(
         ["logs", "https://github.com/o/r/actions/workflows/ci.yml",
          "--output-dir", str(tmp_path)],
-        gh_get=fake_gh.gh_get, gh_graphql_fn=fake_gh.gh_graphql,
-        gh_download_fn=fake_download, stderr=io.StringIO(),
+        client=SimpleNamespace(get=fake_gh.get, graphql=fake_gh.graphql, download=fake_download), stderr=io.StringIO(),
     )
     assert code == 0
     assert downloaded == ["/repos/o/r/actions/jobs/50/logs"]
@@ -316,14 +312,14 @@ def test_watch_workflow_missing_branch_exits_2(fake_gh):
     def gh_get(path, **kw):
         if path == "/repos/o/r/branches/main":
             raise GitHubError("Branch not found (HTTP 404)", status=404)
-        return fake_gh.gh_get(path, **kw)
+        return fake_gh.get(path, **kw)
 
     err = io.StringIO()
     out = io.StringIO()
     code = main(
         ["watch", "https://github.com/o/r/actions/workflows/ci.yml",
          "--interval", "1s", "--timeout", "1s"],
-        gh_get=gh_get, gh_graphql_fn=fake_gh.gh_graphql,
+        client=SimpleNamespace(get=gh_get, graphql=fake_gh.graphql),
         stdout=out, stderr=err,
     )
     assert code == 2
@@ -340,7 +336,7 @@ def test_unexpected_oserror_exits_1_no_traceback(fake_gh):
 
     err = io.StringIO()
     code = main(["status", "https://github.com/o/r/pull/1"],
-                 gh_get=gh_get, gh_graphql_fn=fake_gh.gh_graphql,
+                 client=SimpleNamespace(get=gh_get, graphql=fake_gh.graphql),
                  stderr=err)
     assert code == int(ExitCode.UNEXPECTED) == 1
     stderr_value = err.getvalue()
@@ -353,7 +349,7 @@ def test_defect_in_gh_ci_prints_a_traceback(fake_gh):
     # A bug report needs the place it happened, not only "'NoneType' object has no attribute 'get'".
     err = io.StringIO()
     code = main(["status", "https://github.com/o/r/pull/1"],
-                gh_get=lambda path, **kw: None, gh_graphql_fn=lambda query, **kw: None, stderr=err)
+                client=SimpleNamespace(get=lambda path, **kw: None, graphql=lambda query, **kw: None), stderr=err)
     assert code == 1
     assert "gh-ci: unexpected error" in err.getvalue()
     assert "Traceback (most recent call last)" in err.getvalue()
@@ -367,7 +363,7 @@ def test_defect_in_gh_ci_prints_a_traceback(fake_gh):
 def test_impossible_duration_exits_2(fake_gh, flag, value):
     err = io.StringIO()
     code = main(["watch", "https://github.com/o/r/pull/1", f"{flag}={value}"],
-                gh_get=fake_gh.gh_get, gh_graphql_fn=fake_gh.gh_graphql, stderr=err)
+                client=fake_gh, stderr=err)
     assert code == 2
     assert flag in err.getvalue()
 
@@ -378,8 +374,7 @@ def test_name_the_output_encoding_lacks_does_not_crash(fake_gh):
                     {"jobs": [{"id": 1, "name": "Build 🚀", "status": "completed", "conclusion": "success"}]})
     raw = io.BytesIO()
     out = io.TextIOWrapper(raw, encoding="cp1252")  # a Windows pipe
-    code = main(["status", "https://github.com/o/r/actions/runs/1"], gh_get=fake_gh.gh_get,
-                gh_graphql_fn=fake_gh.gh_graphql, stdout=out, stderr=io.StringIO())
+    code = main(["status", "https://github.com/o/r/actions/runs/1"], client=fake_gh, stdout=out, stderr=io.StringIO())
     out.flush()
     assert code == 0
     assert b"Passed: Build \\U0001f680" in raw.getvalue()
@@ -397,11 +392,10 @@ def test_watch_retries_the_default_branch_lookup(fake_gh):
     def gh_get(path, **kw):
         if failures:
             raise failures.pop()
-        return fake_gh.gh_get(path, **kw)
+        return fake_gh.get(path, **kw)
 
     out, err, clock = io.StringIO(), io.StringIO(), FakeClock()
-    code = main(["watch", "https://github.com/o/r/actions/workflows/ci.yml"], gh_get=gh_get,
-                gh_graphql_fn=fake_gh.gh_graphql, stdout=out, stderr=err, clock=clock)
+    code = main(["watch", "https://github.com/o/r/actions/workflows/ci.yml"], client=SimpleNamespace(get=gh_get, graphql=fake_gh.graphql), stdout=out, stderr=err, clock=clock)
     assert code == 0, err.getvalue()
     assert clock.now() == 20.0
 
@@ -411,8 +405,7 @@ def test_limits_longer_than_any_sleep_are_accepted(fake_gh, flag):
     fake_gh.set_get("/repos/o/r/actions/runs/1", {"id": 1, "name": "CI", "status": "completed"})
     fake_gh.set_get("/repos/o/r/actions/runs/1/jobs",
                     {"jobs": [{"id": 1, "name": "b", "status": "completed", "conclusion": "success"}]})
-    code = main(["watch", "https://github.com/o/r/actions/runs/1", f"{flag}=1e300"], gh_get=fake_gh.gh_get,
-                gh_graphql_fn=fake_gh.gh_graphql, stdout=io.StringIO(), stderr=io.StringIO(), clock=FakeClock())
+    code = main(["watch", "https://github.com/o/r/actions/runs/1", f"{flag}=1e300"], client=fake_gh, stdout=io.StringIO(), stderr=io.StringIO(), clock=FakeClock())
     assert code == 0
 
 
@@ -422,7 +415,7 @@ def test_time_spent_finding_the_target_counts_towards_the_timeout(fake_gh):
 
     out, clock = io.StringIO(), FakeClock()
     code = main(["watch", "https://github.com/o/r/actions/workflows/ci.yml", "--timeout", "35s"],
-                gh_get=gh_get, gh_graphql_fn=fake_gh.gh_graphql, stdout=out, stderr=io.StringIO(), clock=clock)
+                client=SimpleNamespace(get=gh_get, graphql=fake_gh.graphql), stdout=out, stderr=io.StringIO(), clock=clock)
     assert code == 7
     assert clock.now() == 35.0
     assert "timeout reached" in out.getvalue()
@@ -440,11 +433,10 @@ def test_time_of_a_late_target_lookup_is_taken_off_the_timeout(fake_gh):
     def gh_get(path, **kw):
         if failures:
             raise failures.pop()
-        return fake_gh.gh_get(path, **kw)
+        return fake_gh.get(path, **kw)
 
     clock = FakeClock()
-    code = main(["watch", "https://github.com/o/r/actions/workflows/ci.yml", "--timeout", "35s"], gh_get=gh_get,
-                gh_graphql_fn=fake_gh.gh_graphql, stdout=io.StringIO(), stderr=io.StringIO(), clock=clock)
+    code = main(["watch", "https://github.com/o/r/actions/workflows/ci.yml", "--timeout", "35s"], client=SimpleNamespace(get=gh_get, graphql=fake_gh.graphql), stdout=io.StringIO(), stderr=io.StringIO(), clock=clock)
     assert code == 7
     assert clock.now() == 35.0
 
@@ -454,8 +446,7 @@ def test_missing_file_of_our_own_is_not_blamed_on_gh(fake_gh):
         raise FileNotFoundError(2, "No such file or directory", "manifest.json")
 
     err = io.StringIO()
-    code = main(["status", "https://github.com/o/r/pull/1"], gh_get=gh_get,
-                gh_graphql_fn=fake_gh.gh_graphql, stderr=err)
+    code = main(["status", "https://github.com/o/r/pull/1"], client=SimpleNamespace(get=gh_get, graphql=fake_gh.graphql), stderr=err)
     assert code == 1
     assert "manifest.json" in err.getvalue()
 
@@ -463,7 +454,7 @@ def test_missing_file_of_our_own_is_not_blamed_on_gh(fake_gh):
 @pytest.mark.parametrize("command", ["status", "watch", "logs"])
 @pytest.mark.parametrize("path", ["pull/1", "actions/runs/5", "actions/runs/5/job/1", "actions/workflows/ci.yml"])
 def test_every_request_goes_to_the_targets_host(fake_gh, tmp_path, command, path):
-    run = {"id": 5, "name": "CI", "status": "completed", "conclusion": "success", "head_repository": {"full_name": "o/r"}}
+    run = run_json(5)
     job = {"id": 1, "run_id": 5, "name": "build", "status": "completed", "conclusion": "success"}
     fake_gh.set_get("/repos/o/r", {"default_branch": "main"})
     fake_gh.set_get("/repos/o/r/pulls/1", {"state": "open", "mergeable": True, "mergeable_state": "clean", "head": {"sha": "a"}})
@@ -472,7 +463,8 @@ def test_every_request_goes_to_the_targets_host(fake_gh, tmp_path, command, path
     fake_gh.set_get("/repos/o/r/actions/runs/5", run)
     fake_gh.set_get("/repos/o/r/actions/runs/5/jobs", {"jobs": [job]})
     fake_gh.set_get("/repos/o/r/actions/jobs/1", job)
-    fake_gh.queue_graphql({"repository": {"pullRequest": {
+    suite = suite_node(1, 5)
+    fake_gh.queue_graphql(commit_json([check_node(1, suite=suite)], [suite]) if command == "logs" else {"repository": {"pullRequest": {
         "headRefOid": "a", "commits": {"nodes": [{"commit": {"statusCheckRollup": {"contexts": {
             "pageInfo": {"hasNextPage": False, "endCursor": None},
             "nodes": [{
@@ -491,7 +483,7 @@ def test_every_request_goes_to_the_targets_host(fake_gh, tmp_path, command, path
 
     args = [command, f"https://git.example.com/o/r/{path}"]
     code = main(args + (["--output-dir", str(tmp_path)] if command == "logs" else []),
-                gh_get=fake_gh.gh_get, gh_graphql_fn=fake_gh.gh_graphql, gh_download_fn=download,
+                client=SimpleNamespace(get=fake_gh.get, graphql=fake_gh.graphql, download=download),
                 stdout=io.StringIO(), stderr=io.StringIO(), clock=FakeClock())
     assert code == 0
     assert {c["host"] for c in fake_gh.get_calls + fake_gh.graphql_calls + downloads} == {"git.example.com"}
@@ -543,7 +535,7 @@ class _TtyStub(io.StringIO):
 def test_color_always_renders_red_error(fake_gh):
     err = io.StringIO()
     code = main(["--color=always", "status", "not a url"],
-                gh_get=fake_gh.gh_get, gh_graphql_fn=fake_gh.gh_graphql,
+                client=fake_gh,
                 stderr=err)
     assert code == 2
     assert "\033[31m" in err.getvalue()
@@ -552,7 +544,7 @@ def test_color_always_renders_red_error(fake_gh):
 def test_color_never_strips_color_even_with_tty_stderr(fake_gh):
     err = _TtyStub()
     code = main(["--color=never", "status", "not a url"],
-                gh_get=fake_gh.gh_get, gh_graphql_fn=fake_gh.gh_graphql,
+                client=fake_gh,
                 stderr=err)
     assert code == 2
     assert "\033[" not in err.getvalue()
@@ -563,7 +555,7 @@ def test_flag_omitted_no_color_env_disables(fake_gh, monkeypatch):
     monkeypatch.delenv("FORCE_COLOR", raising=False)
     err = _TtyStub()
     code = main(["status", "not a url"],
-                gh_get=fake_gh.gh_get, gh_graphql_fn=fake_gh.gh_graphql,
+                client=fake_gh,
                 stderr=err)
     assert code == 2
     assert "\033[" not in err.getvalue()
@@ -574,7 +566,7 @@ def test_flag_omitted_force_color_enables_non_tty(fake_gh, monkeypatch):
     monkeypatch.setenv("FORCE_COLOR", "1")
     err = io.StringIO()  # non-TTY
     code = main(["status", "not a url"],
-                gh_get=fake_gh.gh_get, gh_graphql_fn=fake_gh.gh_graphql,
+                client=fake_gh,
                 stderr=err)
     assert code == 2
     assert "\033[31m" in err.getvalue()
@@ -586,7 +578,7 @@ def test_flag_omitted_force_color_zero_enables_per_literal_spec(fake_gh, monkeyp
     monkeypatch.setenv("FORCE_COLOR", "0")
     err = io.StringIO()
     code = main(["status", "not a url"],
-                gh_get=fake_gh.gh_get, gh_graphql_fn=fake_gh.gh_graphql,
+                client=fake_gh,
                 stderr=err)
     assert code == 2
     assert "\033[31m" in err.getvalue()
@@ -597,7 +589,7 @@ def test_color_auto_with_no_color_env_disables_via_tty_check(fake_gh, monkeypatc
     monkeypatch.setenv("NO_COLOR", "1")
     err = io.StringIO()  # non-TTY
     code = main(["--color=auto", "status", "not a url"],
-                gh_get=fake_gh.gh_get, gh_graphql_fn=fake_gh.gh_graphql,
+                client=fake_gh,
                 stderr=err)
     assert code == 2
     assert "\033[" not in err.getvalue()
@@ -609,7 +601,7 @@ def test_color_auto_with_force_color_env_disables_via_tty_check(fake_gh, monkeyp
     monkeypatch.setenv("FORCE_COLOR", "1")
     err = io.StringIO()  # non-TTY
     code = main(["--color=auto", "status", "not a url"],
-                gh_get=fake_gh.gh_get, gh_graphql_fn=fake_gh.gh_graphql,
+                client=fake_gh,
                 stderr=err)
     assert code == 2
     assert "\033[" not in err.getvalue()
@@ -624,7 +616,7 @@ def test_color_auto_with_tty_enables(fake_gh, monkeypatch):
     monkeypatch.setenv("NO_COLOR", "1")  # bypassed by auto
     err = _TtyStub()
     code = main(["--color=auto", "status", "not a url"],
-                gh_get=fake_gh.gh_get, gh_graphql_fn=fake_gh.gh_graphql,
+                client=fake_gh,
                 stderr=err)
     assert code == 2
     assert "\033[31m" in err.getvalue()
@@ -635,7 +627,7 @@ def test_color_auto_with_tty_and_force_color_zero_still_enables(fake_gh, monkeyp
     monkeypatch.setenv("FORCE_COLOR", "0")  # bypassed by auto
     err = _TtyStub()
     code = main(["--color=auto", "status", "not a url"],
-                gh_get=fake_gh.gh_get, gh_graphql_fn=fake_gh.gh_graphql,
+                client=fake_gh,
                 stderr=err)
     assert code == 2
     assert "\033[31m" in err.getvalue()
@@ -646,7 +638,7 @@ def test_flag_omitted_no_color_wins_over_force_color(fake_gh, monkeypatch):
     monkeypatch.setenv("FORCE_COLOR", "1")
     err = _TtyStub()
     code = main(["status", "not a url"],
-                gh_get=fake_gh.gh_get, gh_graphql_fn=fake_gh.gh_graphql,
+                client=fake_gh,
                 stderr=err)
     assert code == 2
     assert "\033[" not in err.getvalue()
@@ -660,7 +652,7 @@ def test_argparse_error_not_colored(fake_gh, capsys):
     via capsys to assert no ANSI codes leaked.
     """
     code = main(["--color=always", "no-such-subcommand", "x"],
-                gh_get=fake_gh.gh_get, gh_graphql_fn=fake_gh.gh_graphql)
+                client=fake_gh)
     assert code != 0
     captured = capsys.readouterr()
     assert "\033[" not in captured.err

@@ -112,8 +112,8 @@ def _run_watch_pr(fake_gh, *, interval=10.0, timeout=0.0, stalled_timeout=60.0,
         stalled_timeout=stalled_timeout,
         clock=clock,
         stderr=stderr,
-        gh_get=fake_gh.gh_get,
-        gh_graphql_fn=fake_gh.gh_graphql,
+        gh_get=fake_gh.get,
+        gh_graphql_fn=fake_gh.graphql,
     )
     return code, summary, stderr.getvalue(), clock
 
@@ -373,7 +373,7 @@ def _watch_workflow(fake_gh, *, interval=5.0, stalled_timeout=60.0, clock=None):
                               workflow_path="ci.yml", branch="main"),
         ignore_rules=[], interval=interval, timeout=0.0, stalled_timeout=stalled_timeout,
         clock=clock, stderr=io.StringIO(),
-        gh_get=fake_gh.gh_get, gh_graphql_fn=fake_gh.gh_graphql,
+        gh_get=fake_gh.get, gh_graphql_fn=fake_gh.graphql,
     )
     return code, summary, clock
 
@@ -487,7 +487,7 @@ def test_completed_run_without_jobs_exits_4_immediately(fake_gh):
         target=RunTarget(owner="o", repo="r", host="github.com", run_id=1234),
         ignore_rules=[], interval=10.0, timeout=0.0, stalled_timeout=60.0,
         clock=clock, stderr=io.StringIO(),
-        gh_get=fake_gh.gh_get, gh_graphql_fn=fake_gh.gh_graphql,
+        gh_get=fake_gh.get, gh_graphql_fn=fake_gh.graphql,
     )
     assert code == 4
     assert clock.now() == 0.0
@@ -501,7 +501,7 @@ def _watch_run(fake_gh, run, *jobs_responses, ignore_rules=()):
         target=RunTarget(owner="o", repo="r", host="github.com", run_id=1234),
         ignore_rules=list(ignore_rules), interval=10.0, timeout=0.0, stalled_timeout=60.0,
         clock=clock, stderr=io.StringIO(),
-        gh_get=fake_gh.gh_get, gh_graphql_fn=fake_gh.gh_graphql,
+        gh_get=fake_gh.get, gh_graphql_fn=fake_gh.graphql,
     )
     return code, summary, clock
 
@@ -568,7 +568,7 @@ def test_workflow_target_push_mid_watch_restarts_registration_wait(fake_gh):
                               workflow_path="ci.yml", branch="main"),
         ignore_rules=[], interval=10.0, timeout=0.0, stalled_timeout=60.0,
         clock=FakeClock(), stderr=io.StringIO(),
-        gh_get=fake_gh.gh_get, gh_graphql_fn=fake_gh.gh_graphql,
+        gh_get=fake_gh.get, gh_graphql_fn=fake_gh.graphql,
     )
     assert code == 0
     assert "Passed: build" in summary
@@ -941,8 +941,8 @@ def test_run_target_does_not_call_pr_meta(fake_gh):
         stalled_timeout=60.0,
         clock=FakeClock(),
         stderr=stderr,
-        gh_get=fake_gh.gh_get,
-        gh_graphql_fn=fake_gh.gh_graphql,
+        gh_get=fake_gh.get,
+        gh_graphql_fn=fake_gh.graphql,
     )
     assert code == 0
     assert "Passed: lint" in summary
@@ -968,8 +968,8 @@ def _run_watch_pr_colored(fake_gh, palette, *, interval=10.0, timeout=0.0,
         stalled_timeout=stalled_timeout,
         clock=clock,
         stderr=stderr,
-        gh_get=fake_gh.gh_get,
-        gh_graphql_fn=fake_gh.gh_graphql,
+        gh_get=fake_gh.get,
+        gh_graphql_fn=fake_gh.graphql,
         palette=palette,
     )
     return code, summary, stderr.getvalue(), clock
@@ -1167,7 +1167,7 @@ def test_transient_refetch_errors_do_not_end_the_watch(fake_gh):
                       {"jobs": [_job("build", status="in_progress", conclusion=None)]},
                       {"jobs": [_job("build")]})
     lost = GitHubTransientError('Post "https://api.github.com/graphql": net/http: TLS handshake timeout')
-    code, summary, stderr, clock = _watch_one_run(_failing(fake_gh.gh_get, None, None, lost, lost, lost))
+    code, summary, stderr, clock = _watch_one_run(_failing(fake_gh.get, None, None, lost, lost, lost))
     assert code == 0, summary
     assert clock.now() == 40.0
     assert stderr.count("TLS handshake timeout") == 3
@@ -1179,7 +1179,7 @@ def test_transient_errors_are_retried_only_until_the_deadline(fake_gh):
     fake_gh.set_get("/repos/o/r/actions/runs/1/jobs",
                     {"jobs": [_job("build", status="in_progress", conclusion=None)]})
     lost = GitHubTransientError("error connecting to api.github.com")
-    code, summary, _, clock = _watch_one_run(_failing(fake_gh.gh_get, None, None, *[lost] * 50), timeout=35.0)
+    code, summary, _, clock = _watch_one_run(_failing(fake_gh.get, None, None, *[lost] * 50), timeout=35.0)
     assert code == 7
     assert clock.now() == 35.0
     assert "build" in summary
@@ -1190,14 +1190,14 @@ def test_permanent_refetch_error_ends_the_watch(fake_gh):
     fake_gh.set_get("/repos/o/r/actions/runs/1/jobs",
                     {"jobs": [_job("build", status="in_progress", conclusion=None)]})
     with pytest.raises(GitHubError, match="404"):
-        _watch_one_run(_failing(fake_gh.gh_get, None, None, GitHubError("Not Found (HTTP 404)", status=404)))
+        _watch_one_run(_failing(fake_gh.get, None, None, GitHubError("Not Found (HTTP 404)", status=404)))
 
 
 def test_transient_error_of_the_first_fetch_is_retried(fake_gh):
     fake_gh.set_get("/repos/o/r/actions/runs/1", _RUNNING_RUN)
     fake_gh.set_get("/repos/o/r/actions/runs/1/jobs", {"jobs": [_job("build")]})
     lost = GitHubTransientError("error connecting to api.github.com")
-    code, summary, stderr, clock = _watch_one_run(_failing(fake_gh.gh_get, lost, lost))
+    code, summary, stderr, clock = _watch_one_run(_failing(fake_gh.get, lost, lost))
     assert code == 0, summary
     assert clock.now() == 20.0
     assert stderr.count("retrying in 10s") == 2
@@ -1210,7 +1210,7 @@ def test_github_unreachable_from_the_start_ends_at_the_deadline(fake_gh):
         run_watch(
             target=RunTarget(owner="o", repo="r", host="github.com", run_id=1),
             ignore_rules=[], interval=10.0, timeout=35.0, stalled_timeout=60.0,
-            clock=clock, stderr=err, gh_get=_failing(fake_gh.gh_get, *[lost] * 50),
+            clock=clock, stderr=err, gh_get=_failing(fake_gh.get, *[lost] * 50),
         )
     assert clock.now() == 35.0
     assert err.getvalue().count("error connecting to api.github.com") == 5  # at 0, 10, 20, 30 and 35
@@ -1251,13 +1251,13 @@ def test_time_without_an_answer_does_not_count_as_time_without_progress(fake_gh,
         if calls == 3:  # the second refetch hangs until its time limit
             clock.advance(60.0)
             raise GitHubTransientError("no answer from gh within 60s")
-        return fake_gh.gh_get(path, **kwargs)
+        return fake_gh.get(path, **kwargs)
 
     fake_gh.queue_graphql(*[_graphql_payload(nodes)] * 40)
     code, summary = run_watch(
         target=PrTarget(owner="o", repo="r", host="github.com", pr_number=1),
         ignore_rules=[], interval=10.0, timeout=0.0, stalled_timeout=60.0,
-        clock=clock, stderr=io.StringIO(), gh_get=gh_get, gh_graphql_fn=fake_gh.gh_graphql,
+        clock=clock, stderr=io.StringIO(), gh_get=gh_get, gh_graphql_fn=fake_gh.graphql,
     )
     assert code == code_without_progress, summary
     # More than 60s of answers, besides the 70s from the hung call to the next answer.
@@ -1276,7 +1276,7 @@ def test_hanging_graphql_call_does_not_outlast_the_deadline(fake_gh):
         run_watch(
             target=PrTarget(owner="o", repo="r", host="github.com", pr_number=1),
             ignore_rules=[], interval=10.0, timeout=35.0, stalled_timeout=60.0,
-            clock=clock, stderr=io.StringIO(), gh_get=fake_gh.gh_get, gh_graphql_fn=hangs,
+            clock=clock, stderr=io.StringIO(), gh_get=fake_gh.get, gh_graphql_fn=hangs,
         )
     assert clock.now() == 35.0
 
@@ -1291,7 +1291,7 @@ def test_poll_out_of_time_leaves_none_for_its_next_request(fake_gh):
 
     def slow_get(path, *, time_limit, **kwargs):
         clock.advance(time_limit)
-        return fake_gh.gh_get(path, **kwargs)
+        return fake_gh.get(path, **kwargs)
 
     with pytest.raises(DeadlineReached):
         run_watch(
@@ -1309,12 +1309,12 @@ def test_slow_answers_do_not_delay_the_stall_verdict(fake_gh):
 
     def slow_get(path, **kwargs):
         clock.advance(20.0)
-        return fake_gh.gh_get(path, **kwargs)
+        return fake_gh.get(path, **kwargs)
 
     code, _ = run_watch(
         target=PrTarget(owner="o", repo="r", host="github.com", pr_number=1),
         ignore_rules=[], interval=10.0, timeout=0.0, stalled_timeout=60.0,
-        clock=clock, stderr=io.StringIO(), gh_get=slow_get, gh_graphql_fn=fake_gh.gh_graphql,
+        clock=clock, stderr=io.StringIO(), gh_get=slow_get, gh_graphql_fn=fake_gh.graphql,
     )
     assert code == 5
     # The first snapshot ends at 20; polls end every 30s after it. The timer starts at 50 and passes 60s at 140.
@@ -1330,6 +1330,6 @@ def test_run_with_only_ignored_jobs_ends_at_once(fake_gh):
     code, _ = run_watch(
         target=RunTarget(owner="o", repo="r", host="github.com", run_id=1),
         ignore_rules=[IgnoreRule("job", "build")], interval=10.0, timeout=0.0, stalled_timeout=60.0,
-        clock=clock, stderr=io.StringIO(), gh_get=fake_gh.gh_get,
+        clock=clock, stderr=io.StringIO(), gh_get=fake_gh.get,
     )
     assert (code, clock.now()) == (4, 0.0)

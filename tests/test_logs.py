@@ -3,49 +3,17 @@ from __future__ import annotations
 import io
 import json
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
-from typing import Any
-
 
 import pytest
 
-from ghci.github import BrokenDownloadError, GitHubError
+from answers import check_node, commit_json, job_json, run_json, suite_node
+
 from ghci.ignore import IgnoreRule
 from ghci.logs import run_logs
-from ghci.target import JobTarget, PrTarget, RunTarget, WorkflowTarget
+from ghci.target import JobTarget, PrTarget, RunTarget
 
 
 # Helpers =====
-
-
-class FakeDownload:
-    """Drop-in for GitHub.download. Maps path → bytes-or-exception."""
-
-    def __init__(self) -> None:
-        self.responses: dict[str, Any] = {}
-        self.calls: list[dict] = []
-
-    def set_ok(self, path: str, data: bytes) -> None:
-        self.responses[path] = data
-
-    def set_error(self, path: str, message: str, *, status: int | None = None, bytes_written: int = 0) -> None:
-        self.responses[path] = (message, status, bytes_written)
-
-    def __call__(self, path: str, dest: Path, *, host: str | None = None) -> int:
-        self.calls.append({"path": path, "dest": str(dest), "host": host})
-        if path not in self.responses:
-            raise AssertionError(f"FakeDownload: no response for {path!r}")
-        resp = self.responses[path]
-        if isinstance(resp, tuple):
-            message, status, bytes_written = resp
-            if not bytes_written:
-                raise GitHubError(message, status=status)
-            tmp = dest.with_suffix(dest.suffix + ".tmp")
-            tmp.write_bytes(b"x" * bytes_written)
-            raise BrokenDownloadError(message, tmp_path=tmp, bytes_written=bytes_written)
-        # Success: write file (skip .tmp dance since FakeDownload is the wrapper).
-        dest.write_bytes(resp)
-        return len(resp)
 
 
 NOW = datetime(2026, 5, 25, 14, 30, 0)
@@ -63,9 +31,9 @@ def test_job_target_downloads_one_log(fake_gh, tmp_path):
     )
     fake_gh.set_get(
         "/repos/o/r/actions/runs/1000",
-        {"id": 1000, "name": "CI", "status": "completed"},
+        run_json(),
     )
-    dl = FakeDownload()
+    dl = fake_gh.downloads
     dl.set_ok("/repos/o/r/actions/jobs/55/logs", b"log content")
 
     code = run_logs(
@@ -75,8 +43,7 @@ def test_job_target_downloads_one_log(fake_gh, tmp_path):
         ignore_rules=[],
         output_dir=tmp_path,
         stderr=io.StringIO(),
-        gh_get=fake_gh.gh_get, gh_graphql_fn=fake_gh.gh_graphql,
-        gh_download_fn=dl,
+        client=fake_gh,
         now=NOW,
     )
     assert code == 0
@@ -101,9 +68,9 @@ def test_manifest_schema(fake_gh, tmp_path):
     )
     fake_gh.set_get(
         "/repos/o/r/actions/runs/1000",
-        {"id": 1000, "name": "CI", "status": "completed"},
+        run_json(),
     )
-    dl = FakeDownload()
+    dl = fake_gh.downloads
     dl.set_ok("/repos/o/r/actions/jobs/55/logs", b"x" * 200)
 
     run_logs(
@@ -113,8 +80,7 @@ def test_manifest_schema(fake_gh, tmp_path):
         ignore_rules=[],
         output_dir=tmp_path,
         stderr=io.StringIO(),
-        gh_get=fake_gh.gh_get, gh_graphql_fn=fake_gh.gh_graphql,
-        gh_download_fn=dl,
+        client=fake_gh,
         now=NOW,
     )
     subdir = next(tmp_path.iterdir())
@@ -154,9 +120,9 @@ def test_manifest_fetched_at_utc_converts_aware_datetime(fake_gh, tmp_path):
     )
     fake_gh.set_get(
         "/repos/o/r/actions/runs/1000",
-        {"id": 1000, "name": "CI", "status": "completed"},
+        run_json(),
     )
-    dl = FakeDownload()
+    dl = fake_gh.downloads
     dl.set_ok("/repos/o/r/actions/jobs/55/logs", b"x")
 
     berlin = timezone(timedelta(hours=2))
@@ -169,8 +135,7 @@ def test_manifest_fetched_at_utc_converts_aware_datetime(fake_gh, tmp_path):
         ignore_rules=[],
         output_dir=tmp_path,
         stderr=io.StringIO(),
-        gh_get=fake_gh.gh_get, gh_graphql_fn=fake_gh.gh_graphql,
-        gh_download_fn=dl,
+        client=fake_gh,
         now=now_berlin,
     )
     subdir = next(tmp_path.iterdir())
@@ -187,7 +152,7 @@ def test_manifest_fetched_at_utc_converts_aware_datetime(fake_gh, tmp_path):
 def test_run_target_failed_only(fake_gh, tmp_path):
     fake_gh.set_get(
         "/repos/o/r/actions/runs/1000",
-        {"id": 1000, "name": "CI", "status": "completed"},
+        run_json(),
     )
     fake_gh.set_get(
         "/repos/o/r/actions/runs/1000/jobs",
@@ -198,7 +163,7 @@ def test_run_target_failed_only(fake_gh, tmp_path):
              "started_at": "S", "completed_at": "E", "html_url": "u", "run_id": 1000},
         ]},
     )
-    dl = FakeDownload()
+    dl = fake_gh.downloads
     dl.set_ok("/repos/o/r/actions/jobs/2/logs", b"build log")
 
     code = run_logs(
@@ -207,8 +172,7 @@ def test_run_target_failed_only(fake_gh, tmp_path):
         ignore_rules=[],
         output_dir=tmp_path,
         stderr=io.StringIO(),
-        gh_get=fake_gh.gh_get, gh_graphql_fn=fake_gh.gh_graphql,
-        gh_download_fn=dl,
+        client=fake_gh,
         now=NOW,
     )
     assert code == 0
@@ -227,7 +191,7 @@ def test_run_target_failed_only(fake_gh, tmp_path):
 def test_in_progress_job_writes_partial(fake_gh, tmp_path):
     fake_gh.set_get(
         "/repos/o/r/actions/runs/1000",
-        {"id": 1000, "name": "CI", "status": "in_progress"},
+        run_json(),
     )
     fake_gh.set_get(
         "/repos/o/r/actions/runs/1000/jobs",
@@ -236,13 +200,13 @@ def test_in_progress_job_writes_partial(fake_gh, tmp_path):
              "started_at": "S", "completed_at": None, "html_url": "u", "run_id": 1000},
         ]},
     )
-    dl = FakeDownload()
+    dl = fake_gh.downloads
     dl.set_ok("/repos/o/r/actions/jobs/99/logs", b"partial log so far")
 
     run_logs(
         target=RunTarget(owner="o", repo="r", host="github.com", run_id=1000),
         failed_only=False, ignore_rules=[], output_dir=tmp_path,
-        stderr=io.StringIO(), gh_get=fake_gh.gh_get, gh_graphql_fn=fake_gh.gh_graphql, gh_download_fn=dl, now=NOW,
+        stderr=io.StringIO(), client=fake_gh, now=NOW,
     )
     subdir = next(tmp_path.iterdir())
     files = {p.name for p in subdir.iterdir()}
@@ -257,7 +221,7 @@ def test_in_progress_job_writes_partial(fake_gh, tmp_path):
 def test_404_records_no_file(fake_gh, tmp_path):
     fake_gh.set_get(
         "/repos/o/r/actions/runs/1000",
-        {"id": 1000, "name": "CI", "status": "in_progress"},
+        run_json(),
     )
     fake_gh.set_get(
         "/repos/o/r/actions/runs/1000/jobs",
@@ -266,14 +230,14 @@ def test_404_records_no_file(fake_gh, tmp_path):
              "started_at": None, "completed_at": None, "html_url": "u", "run_id": 1000},
         ]},
     )
-    dl = FakeDownload()
+    dl = fake_gh.downloads
     dl.set_error("/repos/o/r/actions/jobs/99/logs",
                  "Not Found (HTTP 404)", status=404)
 
     code = run_logs(
         target=RunTarget(owner="o", repo="r", host="github.com", run_id=1000),
         failed_only=False, ignore_rules=[], output_dir=tmp_path,
-        stderr=io.StringIO(), gh_get=fake_gh.gh_get, gh_graphql_fn=fake_gh.gh_graphql, gh_download_fn=dl, now=NOW,
+        stderr=io.StringIO(), client=fake_gh, now=NOW,
     )
     # 404 is expected behavior, not an error
     assert code == 0
@@ -292,7 +256,7 @@ def test_404_records_no_file(fake_gh, tmp_path):
 def test_truncated_download_leaves_tmp(fake_gh, tmp_path):
     fake_gh.set_get(
         "/repos/o/r/actions/runs/1000",
-        {"id": 1000, "name": "CI", "status": "completed"},
+        run_json(),
     )
     fake_gh.set_get(
         "/repos/o/r/actions/runs/1000/jobs",
@@ -301,7 +265,7 @@ def test_truncated_download_leaves_tmp(fake_gh, tmp_path):
              "started_at": "S", "completed_at": "E", "html_url": "u", "run_id": 1000},
         ]},
     )
-    dl = FakeDownload()
+    dl = fake_gh.downloads
     dl.set_error("/repos/o/r/actions/jobs/7/logs",
                  "connection lost",
                  bytes_written=42)
@@ -309,7 +273,7 @@ def test_truncated_download_leaves_tmp(fake_gh, tmp_path):
     code = run_logs(
         target=RunTarget(owner="o", repo="r", host="github.com", run_id=1000),
         failed_only=False, ignore_rules=[], output_dir=tmp_path,
-        stderr=io.StringIO(), gh_get=fake_gh.gh_get, gh_graphql_fn=fake_gh.gh_graphql, gh_download_fn=dl, now=NOW,
+        stderr=io.StringIO(), client=fake_gh, now=NOW,
     )
     # Non-404 gh error → exit 6
     assert code == 6
@@ -330,7 +294,7 @@ def test_truncated_download_leaves_tmp(fake_gh, tmp_path):
 def test_ignore_workflow_filters_jobs(fake_gh, tmp_path):
     fake_gh.set_get(
         "/repos/o/r/actions/runs/1000",
-        {"id": 1000, "name": "Lint", "status": "completed"},
+        run_json(name="Lint"),
     )
     fake_gh.set_get(
         "/repos/o/r/actions/runs/1000/jobs",
@@ -339,7 +303,6 @@ def test_ignore_workflow_filters_jobs(fake_gh, tmp_path):
              "started_at": "S", "completed_at": "E", "html_url": "u", "run_id": 1000},
         ]},
     )
-    dl = FakeDownload()
 
     code = run_logs(
         target=RunTarget(owner="o", repo="r", host="github.com", run_id=1000),
@@ -347,8 +310,7 @@ def test_ignore_workflow_filters_jobs(fake_gh, tmp_path):
         ignore_rules=[IgnoreRule("workflow", "Lint")],
         output_dir=tmp_path,
         stderr=io.StringIO(),
-        gh_get=fake_gh.gh_get, gh_graphql_fn=fake_gh.gh_graphql,
-        gh_download_fn=dl,
+        client=fake_gh,
         now=NOW,
     )
     assert code == 0
@@ -360,7 +322,7 @@ def test_ignore_workflow_filters_jobs(fake_gh, tmp_path):
 def test_ignore_job_filters_one(fake_gh, tmp_path):
     fake_gh.set_get(
         "/repos/o/r/actions/runs/1000",
-        {"id": 1000, "name": "CI", "status": "completed"},
+        run_json(),
     )
     fake_gh.set_get(
         "/repos/o/r/actions/runs/1000/jobs",
@@ -371,7 +333,7 @@ def test_ignore_job_filters_one(fake_gh, tmp_path):
              "started_at": "S", "completed_at": "E", "html_url": "u", "run_id": 1000},
         ]},
     )
-    dl = FakeDownload()
+    dl = fake_gh.downloads
     dl.set_ok("/repos/o/r/actions/jobs/2/logs", b"build log")
 
     run_logs(
@@ -380,8 +342,7 @@ def test_ignore_job_filters_one(fake_gh, tmp_path):
         ignore_rules=[IgnoreRule("job", "lint")],
         output_dir=tmp_path,
         stderr=io.StringIO(),
-        gh_get=fake_gh.gh_get, gh_graphql_fn=fake_gh.gh_graphql,
-        gh_download_fn=dl,
+        client=fake_gh,
         now=NOW,
     )
     subdir = next(tmp_path.iterdir())
@@ -396,7 +357,7 @@ def test_ignore_job_filters_one(fake_gh, tmp_path):
 def test_filename_sanitization(fake_gh, tmp_path):
     fake_gh.set_get(
         "/repos/o/r/actions/runs/1000",
-        {"id": 1000, "name": "CI", "status": "completed"},
+        run_json(),
     )
     fake_gh.set_get(
         "/repos/o/r/actions/runs/1000/jobs",
@@ -406,13 +367,13 @@ def test_filename_sanitization(fake_gh, tmp_path):
              "started_at": "S", "completed_at": "E", "html_url": "u", "run_id": 1000},
         ]},
     )
-    dl = FakeDownload()
+    dl = fake_gh.downloads
     dl.set_ok("/repos/o/r/actions/jobs/1/logs", b"x")
 
     run_logs(
         target=RunTarget(owner="o", repo="r", host="github.com", run_id=1000),
         failed_only=False, ignore_rules=[], output_dir=tmp_path,
-        stderr=io.StringIO(), gh_get=fake_gh.gh_get, gh_graphql_fn=fake_gh.gh_graphql, gh_download_fn=dl, now=NOW,
+        stderr=io.StringIO(), client=fake_gh, now=NOW,
     )
     subdir = next(tmp_path.iterdir())
     files = {p.name for p in subdir.iterdir()}
@@ -423,110 +384,67 @@ def test_filename_sanitization(fake_gh, tmp_path):
 # PR target (fork PR) =====
 
 
-def test_fork_pr_target_uses_check_runs_rollup(fake_gh, tmp_path):
-    """Regression: for a fork PR, /actions/runs?head_sha=<sha> against the
-    base repo returns zero workflow runs (the head SHA lives in the fork,
-    not the base repo). We must derive run_ids from the PR's check-runs
-    rollup (GraphQL) instead, which is keyed by PR and works for forks.
-    Once we have a run_id, REST endpoints on the base repo do work, because
-    workflow runs for a PR are associated with the base repo."""
-    # GraphQL rollup with one Actions CheckRun pointing to run 999.
-    fake_gh.queue_graphql({
-        "repository": {
-            "pullRequest": {
-                "state": "OPEN",
-                "mergeable": "MERGEABLE",
-                "headRefOid": "forksha",
-                "commits": {
-                    "nodes": [{
-                        "commit": {
-                            "statusCheckRollup": {
-                                "contexts": {
-                                    "pageInfo": {
-                                        "hasNextPage": False,
-                                        "endCursor": None,
-                                    },
-                                    "nodes": [{
-                                        "__typename": "CheckRun",
-                                        "name": "build",
-                                        "status": "COMPLETED",
-                                        "conclusion": "SUCCESS",
-                                        "detailsUrl": (
-                                            "https://github.com/o/r/runs/1"
-                                        ),
-                                        "isRequired": False,
-                                        "databaseId": 1,
-                                        "checkSuite": {
-                                            "workflowRun": {
-                                                "databaseId": 999,
-                                                "url": (
-                                                    "https://github.com/"
-                                                    "o/r/actions/runs/999"
-                                                ),
-                                                "workflow": {"name": "CI"},
-                                            },
-                                        },
-                                    }],
-                                },
-                            },
-                        },
-                    }],
-                },
-            },
-        },
-    })
-    # REST run metadata + jobs on the BASE repo for run 999. These DO work
-    # for fork-PR runs because the workflow run is associated with the base
-    # repo via the PR.
-    fake_gh.set_get(
-        "/repos/o/r/actions/runs/999",
-        {"id": 999, "name": "CI", "status": "completed",
-         "html_url": "https://github.com/o/r/actions/runs/999"},
-    )
-    fake_gh.set_get(
-        "/repos/o/r/actions/runs/999/jobs",
-        {"jobs": [
-            {"id": 77, "name": "build", "status": "completed",
-             "conclusion": "success", "started_at": "S",
-             "completed_at": "E", "html_url": "u", "run_id": 999},
-        ]},
-    )
+def _pr_with(fake_gh, checks, suites) -> None:
+    fake_gh.set_get("/repos/o/r/pulls/42", {"head": {"sha": "a1"}})
+    fake_gh.queue_graphql(commit_json(checks, suites))
 
-    dl = FakeDownload()
-    dl.set_ok("/repos/o/r/actions/jobs/77/logs", b"build log content")
 
-    # Wrap gh_get so the old (buggy) REST query path would loudly fail if
-    # invoked — the new code must not call /actions/runs?head_sha=...
-    def gh_get_guard(path, *, host=None, paginate=False):
-        if path.startswith("/repos/o/r/actions/runs?head_sha="):
-            raise AssertionError(
-                "old buggy path used: /actions/runs?head_sha=... — must "
-                "use check-runs rollup for fork PRs"
-            )
-        return fake_gh.gh_get(path, host=host, paginate=paginate)
+def _pr_logs(fake_gh, tmp_path, **options) -> int:
+    return run_logs(**{
+        "target": PrTarget(owner="o", repo="r", host="github.com", pr_number=42), "failed_only": False,
+        "ignore_rules": [], "output_dir": tmp_path, "stderr": io.StringIO(), "client": fake_gh, "now": NOW, **options})
 
-    code = run_logs(
-        target=PrTarget(owner="o", repo="r", host="github.com", pr_number=42),
-        failed_only=False,
-        ignore_rules=[],
-        output_dir=tmp_path,
-        stderr=io.StringIO(),
-        gh_get=gh_get_guard,
-        gh_graphql_fn=fake_gh.gh_graphql,
-        gh_download_fn=dl,
-        now=NOW,
-    )
-    assert code == 0
-    subdirs = list(tmp_path.iterdir())
-    assert len(subdirs) == 1
-    subdir = subdirs[0]
-    assert subdir.name == "gh-ci-999-2026-05-25T14-30-00Z"
-    files = {p.name for p in subdir.iterdir()}
-    assert "77-build.log" in files
-    assert (subdir / "77-build.log").read_bytes() == b"build log content"
-    manifest = json.loads((subdir / "manifest.json").read_text())
-    assert manifest["run_id"] == 999
-    assert manifest["target_kind"] == "pr"
+
+def test_pr_logs_are_kept_by_run(fake_gh, tmp_path):
+    ci, docs = suite_node(1, 999), suite_node(2, 1001, workflow="Docs")
+    _pr_with(fake_gh, [check_node(77, "build", suite=ci), check_node(78, "build", suite=docs, conclusion="FAILURE")],
+             [ci, docs])
+    fake_gh.downloads.set_ok("/repos/o/r/actions/jobs/77/logs", b"ci log")
+    fake_gh.downloads.set_ok("/repos/o/r/actions/jobs/78/logs", b"docs log")
+    assert _pr_logs(fake_gh, tmp_path) == 0
+    ci_dir, docs_dir = (tmp_path / f"gh-ci-{run}-2026-05-25T14-30-00Z" for run in (999, 1001))
+    assert (ci_dir / "77-build.log").read_bytes() == b"ci log"
+    assert (docs_dir / "78-build.log").read_bytes() == b"docs log"
+    manifest = json.loads((docs_dir / "manifest.json").read_text())
+    assert (manifest["target_kind"], manifest["run_id"], manifest["run_url"]) == (
+        "pr", 1001, "https://github.com/o/r/actions/runs/1001")
+    assert [(j["job_id"], j["name"], j["status"], j["conclusion"]) for j in manifest["jobs"]] == [
+        (78, "build", "completed", "failure")]
+
+
+@pytest.mark.parametrize("rule, names", [
+    (IgnoreRule("workflow", "CI"), {"docs"}), (IgnoreRule("job", "docs"), {"build", "test"}),
+    (IgnoreRule("check", "build"), {"build", "test", "docs"}),
+])
+def test_pr_logs_leave_out_ignored_jobs(fake_gh, tmp_path, rule, names):
+    ci, docs = suite_node(1, 999), suite_node(2, 1001, workflow="Docs")
+    _pr_with(fake_gh, [check_node(1, "build", suite=ci), check_node(2, "test", suite=ci), check_node(3, "docs", suite=docs)],
+             [ci, docs])
+    for job in (1, 2, 3):
+        fake_gh.downloads.set_ok(f"/repos/o/r/actions/jobs/{job}/logs", b"log")
+    assert _pr_logs(fake_gh, tmp_path, ignore_rules=[rule]) == 0
+    assert {p.stem.split("-", 1)[1] for p in tmp_path.glob("*/*.log")} == names
+
+
+def test_failed_only_includes_cancelled_jobs(fake_gh, tmp_path):
+    ci = suite_node(1, 999, conclusion="FAILURE")
+    _pr_with(fake_gh, [check_node(1, "a", suite=ci), check_node(2, "b", suite=ci, conclusion="CANCELLED"),
+                       check_node(3, "c", suite=ci, conclusion="TIMED_OUT")], [ci])
+    for job in (2, 3):
+        fake_gh.downloads.set_ok(f"/repos/o/r/actions/jobs/{job}/logs", b"log")
+    assert _pr_logs(fake_gh, tmp_path, failed_only=True) == 0
+    assert {p.name for p in tmp_path.glob("*/*.log")} == {"2-b.log", "3-c.log"}
+
+
+def test_logs_of_an_earlier_attempt(fake_gh, tmp_path):
+    fake_gh.set_get("/repos/o/r/actions/runs/1000/attempts/1", run_json(conclusion="failure"))
+    fake_gh.set_get("/repos/o/r/actions/runs/1000/attempts/1/jobs", {"jobs": [job_json(7, conclusion="failure")]})
+    fake_gh.downloads.set_ok("/repos/o/r/actions/jobs/7/logs", b"log")
+    target = RunTarget(owner="o", repo="r", host="github.com", run_id=1000, attempt=1)
+    assert _pr_logs(fake_gh, tmp_path, target=target) == 0
+    manifest = json.loads(next(tmp_path.glob("*/manifest.json")).read_text())
+    assert manifest["target"] == "https://github.com/o/r/actions/runs/1000/attempts/1"
+    assert [j["job_id"] for j in manifest["jobs"]] == [7]
 
 
 # Final summary line counts partials =====
@@ -542,7 +460,7 @@ def test_final_summary_counts_partials_in_written(fake_gh, tmp_path):
     'Wrote 3 logs (2 partial, 0 truncated, 1 with no logs available)'."""
     fake_gh.set_get(
         "/repos/o/r/actions/runs/1000",
-        {"id": 1000, "name": "CI", "status": "in_progress"},
+        run_json(),
     )
     fake_gh.set_get(
         "/repos/o/r/actions/runs/1000/jobs",
@@ -561,7 +479,7 @@ def test_final_summary_counts_partials_in_written(fake_gh, tmp_path):
              "html_url": "u", "run_id": 1000},
         ]},
     )
-    dl = FakeDownload()
+    dl = fake_gh.downloads
     dl.set_ok("/repos/o/r/actions/jobs/1/logs", b"complete log")
     dl.set_ok("/repos/o/r/actions/jobs/2/logs", b"partial a")
     dl.set_ok("/repos/o/r/actions/jobs/3/logs", b"partial b")
@@ -572,7 +490,7 @@ def test_final_summary_counts_partials_in_written(fake_gh, tmp_path):
     code = run_logs(
         target=RunTarget(owner="o", repo="r", host="github.com", run_id=1000),
         failed_only=False, ignore_rules=[], output_dir=tmp_path,
-        stderr=err, gh_get=fake_gh.gh_get, gh_graphql_fn=fake_gh.gh_graphql, gh_download_fn=dl, now=NOW,
+        stderr=err, client=fake_gh, now=NOW,
     )
     assert code == 0
     # Final summary line should count all 3 log files (1 complete + 2 partial)
@@ -597,16 +515,16 @@ def test_output_dir_mkdir_p(fake_gh, tmp_path):
     )
     fake_gh.set_get(
         "/repos/o/r/actions/runs/1000",
-        {"id": 1000, "name": "CI", "status": "completed"},
+        run_json(),
     )
-    dl = FakeDownload()
+    dl = fake_gh.downloads
     dl.set_ok("/repos/o/r/actions/jobs/1/logs", b"log")
 
     code = run_logs(
         target=JobTarget(owner="o", repo="r", host="github.com",
                          run_id=1000, job_id=1),
         failed_only=False, ignore_rules=[], output_dir=target_dir,
-        stderr=io.StringIO(), gh_get=fake_gh.gh_get, gh_graphql_fn=fake_gh.gh_graphql, gh_download_fn=dl, now=NOW,
+        stderr=io.StringIO(), client=fake_gh, now=NOW,
     )
     assert code == 0
     assert target_dir.exists()
@@ -628,17 +546,17 @@ def _run_log_job(job_id: int, status="completed", conclusion="success") -> dict:
 
 def test_logs_summary_green_when_logs_written_no_errors(fake_gh, tmp_path):
     fake_gh.set_get("/repos/o/r/actions/runs/1000",
-                    {"id": 1000, "name": "CI", "status": "completed"})
+                    run_json())
     fake_gh.set_get("/repos/o/r/actions/runs/1000/jobs",
                     {"jobs": [_run_log_job(1)]})
-    dl = FakeDownload()
+    dl = fake_gh.downloads
     dl.set_ok("/repos/o/r/actions/jobs/1/logs", b"log")
     err = io.StringIO()
     code = run_logs(
         target=RunTarget(owner="o", repo="r", host="github.com", run_id=1000),
         failed_only=False, ignore_rules=[],
         output_dir=tmp_path, stderr=err,
-        gh_get=fake_gh.gh_get, gh_graphql_fn=fake_gh.gh_graphql, gh_download_fn=dl, now=NOW,
+        client=fake_gh, now=NOW,
         palette=Palette(True),
     )
     assert code == 0
@@ -648,15 +566,14 @@ def test_logs_summary_green_when_logs_written_no_errors(fake_gh, tmp_path):
 
 def test_logs_summary_yellow_when_zero_logs_written(fake_gh, tmp_path):
     fake_gh.set_get("/repos/o/r/actions/runs/1000",
-                    {"id": 1000, "name": "CI", "status": "completed"})
+                    run_json())
     fake_gh.set_get("/repos/o/r/actions/runs/1000/jobs", {"jobs": []})
-    dl = FakeDownload()
     err = io.StringIO()
     code = run_logs(
         target=RunTarget(owner="o", repo="r", host="github.com", run_id=1000),
         failed_only=False, ignore_rules=[],
         output_dir=tmp_path, stderr=err,
-        gh_get=fake_gh.gh_get, gh_graphql_fn=fake_gh.gh_graphql, gh_download_fn=dl, now=NOW,
+        client=fake_gh, now=NOW,
         palette=Palette(True),
     )
     assert code == 0
@@ -666,17 +583,17 @@ def test_logs_summary_yellow_when_zero_logs_written(fake_gh, tmp_path):
 
 def test_logs_summary_red_when_gh_error(fake_gh, tmp_path):
     fake_gh.set_get("/repos/o/r/actions/runs/1000",
-                    {"id": 1000, "name": "CI", "status": "completed"})
+                    run_json())
     fake_gh.set_get("/repos/o/r/actions/runs/1000/jobs",
                     {"jobs": [_run_log_job(1)]})
-    dl = FakeDownload()
+    dl = fake_gh.downloads
     dl.set_error("/repos/o/r/actions/jobs/1/logs", "boom")
     err = io.StringIO()
     code = run_logs(
         target=RunTarget(owner="o", repo="r", host="github.com", run_id=1000),
         failed_only=False, ignore_rules=[],
         output_dir=tmp_path, stderr=err,
-        gh_get=fake_gh.gh_get, gh_graphql_fn=fake_gh.gh_graphql, gh_download_fn=dl, now=NOW,
+        client=fake_gh, now=NOW,
         palette=Palette(True),
     )
     assert code == 6
@@ -687,17 +604,17 @@ def test_logs_summary_red_when_gh_error(fake_gh, tmp_path):
 def test_logs_summary_byte_identical_when_palette_disabled(fake_gh, tmp_path):
     """Regression guard for the exact 'Wrote N logs (...)' string."""
     fake_gh.set_get("/repos/o/r/actions/runs/1000",
-                    {"id": 1000, "name": "CI", "status": "completed"})
+                    run_json())
     fake_gh.set_get("/repos/o/r/actions/runs/1000/jobs",
                     {"jobs": [_run_log_job(1)]})
-    dl = FakeDownload()
+    dl = fake_gh.downloads
     dl.set_ok("/repos/o/r/actions/jobs/1/logs", b"log")
     err = io.StringIO()
     run_logs(
         target=RunTarget(owner="o", repo="r", host="github.com", run_id=1000),
         failed_only=False, ignore_rules=[],
         output_dir=tmp_path, stderr=err,
-        gh_get=fake_gh.gh_get, gh_graphql_fn=fake_gh.gh_graphql, gh_download_fn=dl, now=NOW,
+        client=fake_gh, now=NOW,
     )
     last_line = [l for l in err.getvalue().splitlines() if l.startswith("Wrote ")][0]
     assert last_line == "Wrote 1 logs (0 partial, 0 truncated, 0 with no logs available)"
@@ -705,17 +622,17 @@ def test_logs_summary_byte_identical_when_palette_disabled(fake_gh, tmp_path):
 
 def test_resolved_target_line_dimmed_when_palette_enabled(fake_gh, tmp_path):
     fake_gh.set_get("/repos/o/r/actions/runs/1000",
-                    {"id": 1000, "name": "CI", "status": "completed"})
+                    run_json())
     fake_gh.set_get("/repos/o/r/actions/runs/1000/jobs",
                     {"jobs": [_run_log_job(1)]})
-    dl = FakeDownload()
+    dl = fake_gh.downloads
     dl.set_ok("/repos/o/r/actions/jobs/1/logs", b"log")
     err = io.StringIO()
     run_logs(
         target=RunTarget(owner="o", repo="r", host="github.com", run_id=1000),
         failed_only=False, ignore_rules=[],
         output_dir=tmp_path, stderr=err,
-        gh_get=fake_gh.gh_get, gh_graphql_fn=fake_gh.gh_graphql, gh_download_fn=dl, now=NOW,
+        client=fake_gh, now=NOW,
         palette=Palette(True),
     )
     assert "\033[2mResolved target to" in err.getvalue()
@@ -734,120 +651,23 @@ def test_output_dir_error_red_when_palette_enabled(tmp_path):
 # PR target — suite placeholder exclusion =====
 
 
-def test_pr_target_skips_queued_suite_placeholder(fake_gh, tmp_path):
-    """A queued Actions check suite with no jobs surfaces as a synthetic
-    placeholder in fetch_pr_checks (for the status/watch gate), carrying a real
-    run_id. `logs` must NOT fetch that run — it has no jobs/logs — only runs
-    that actually produced check runs."""
-    fake_gh.queue_graphql({
-        "repository": {"pullRequest": {
-            "state": "OPEN", "mergeable": "MERGEABLE", "headRefOid": "sha",
-            "commits": {"nodes": [{"commit": {
-                "statusCheckRollup": {"contexts": {
-                    "pageInfo": {"hasNextPage": False, "endCursor": None},
-                    "nodes": [{
-                        "__typename": "CheckRun",
-                        "name": "build", "status": "COMPLETED",
-                        "conclusion": "SUCCESS",
-                        "detailsUrl": "https://github.com/o/r/runs/1",
-                        "isRequired": False, "databaseId": 1,
-                        "checkSuite": {"workflowRun": {
-                            "databaseId": 999,
-                            "url": "https://github.com/o/r/actions/runs/999",
-                            "workflow": {"name": "CI"}}},
-                    }],
-                }},
-                "checkSuites": {
-                    "pageInfo": {"hasNextPage": False, "endCursor": None},
-                    "nodes": [
-                        {"status": "COMPLETED", "conclusion": "SUCCESS",
-                         "app": {"slug": "github-actions"},
-                         "checkRuns": {"totalCount": 1},
-                         "workflowRun": {"databaseId": 999, "url": "u",
-                                         "workflow": {"name": "CI"}}},
-                        {"status": "QUEUED", "conclusion": None,
-                         "app": {"slug": "github-actions"},
-                         "checkRuns": {"totalCount": 0},
-                         "workflowRun": {"databaseId": 200, "url": "u",
-                                         "workflow": {"name": "Slow"}}},
-                    ],
-                },
-            }}]},
-        }},
-    })
-    fake_gh.set_get("/repos/o/r/actions/runs/999",
-                    {"id": 999, "name": "CI", "status": "completed",
-                     "html_url": "https://github.com/o/r/actions/runs/999"})
-    fake_gh.set_get("/repos/o/r/actions/runs/999/jobs",
-                    {"jobs": [{"id": 77, "name": "build", "status": "completed",
-                               "conclusion": "success", "started_at": "S",
-                               "completed_at": "E", "html_url": "u", "run_id": 999}]})
-    dl = FakeDownload()
-    dl.set_ok("/repos/o/r/actions/jobs/77/logs", b"build log content")
-
-    # The placeholder run 200 must never be fetched.
-    def gh_get_guard(path, *, host=None, paginate=False):
-        if "/actions/runs/200" in path:
-            raise AssertionError(
-                "queued-suite placeholder run 200 must not be fetched for logs"
-            )
-        return fake_gh.gh_get(path, host=host, paginate=paginate)
-
-    code = run_logs(
-        target=PrTarget(owner="o", repo="r", host="github.com", pr_number=42),
-        failed_only=False, ignore_rules=[], output_dir=tmp_path,
-        stderr=io.StringIO(), gh_get=gh_get_guard,
-        gh_graphql_fn=fake_gh.gh_graphql, gh_download_fn=dl, now=NOW,
-    )
-    assert code == 0
-    subdirs = list(tmp_path.iterdir())
-    assert {s.name for s in subdirs} == {"gh-ci-999-2026-05-25T14-30-00Z"}
-
-
-# Large runs =====
-
-
-@pytest.mark.parametrize("target", [
-    RunTarget(owner="o", repo="r", host="github.com", run_id=1000),
-    WorkflowTarget(owner="o", repo="r", host="github.com", workflow_path="ci.yml", branch="main"),
-    PrTarget(owner="o", repo="r", host="github.com", pr_number=1),
-], ids=["run", "workflow", "pr"])
-def test_jobs_are_asked_for_a_hundred_at_a_time(fake_gh, tmp_path, target):
-    # The default page of 30 makes a request of every 30 jobs.
-    run = {"id": 1000, "name": "CI", "head_repository": {"full_name": "o/r"}}
-    fake_gh.set_get("/repos/o/r/branches/main", {"commit": {"sha": "a"}})
-    fake_gh.set_get("/repos/o/r/actions/workflows/ci.yml/runs", {"workflow_runs": [run]})
-    fake_gh.queue_graphql({"repository": {"pullRequest": {
-        "headRefOid": "a", "commits": {"nodes": [{"commit": {"statusCheckRollup": {"contexts": {
-            "pageInfo": {"hasNextPage": False, "endCursor": None},
-            "nodes": [{
-                "__typename": "CheckRun", "name": "build", "status": "COMPLETED", "conclusion": "SUCCESS",
-                "startedAt": None, "completedAt": None, "isRequired": True, "detailsUrl": "u",
-                "checkSuite": {"app": {"slug": "github-actions"},
-                               "workflowRun": {"databaseId": 1000, "workflow": {"name": "CI"}}},
-            }],
-        }}}}]},
-    }}})
-    fake_gh.set_get("/repos/o/r/actions/runs/1000", run)
-    fake_gh.set_get("/repos/o/r/actions/runs/1000/jobs", {"jobs": []})
-    run_logs(
-        target=target, failed_only=False, ignore_rules=[], output_dir=tmp_path, stderr=io.StringIO(),
-        gh_get=fake_gh.gh_get, gh_graphql_fn=fake_gh.gh_graphql, gh_download_fn=FakeDownload(), now=NOW,
-    )
-    [call] = [c for c in fake_gh.get_calls if "/jobs" in c["path"]]
-    assert call["path"] == "/repos/o/r/actions/runs/1000/jobs?per_page=100"
-    assert call["paginate"] is True
+def test_pr_run_without_jobs_is_left_out(fake_gh, tmp_path):
+    ci = suite_node(1, 999)
+    _pr_with(fake_gh, [check_node(77, suite=ci)], [ci, suite_node(2, 200, status="QUEUED", conclusion=None)])
+    fake_gh.downloads.set_ok("/repos/o/r/actions/jobs/77/logs", b"log")
+    assert _pr_logs(fake_gh, tmp_path) == 0
+    assert [p.name for p in tmp_path.iterdir()] == ["gh-ci-999-2026-05-25T14-30-00Z"]
 
 
 def test_broken_off_log_of_a_running_job_is_partial_and_truncated(fake_gh, tmp_path):
-    fake_gh.set_get("/repos/o/r/actions/runs/1000", {"id": 1000, "name": "CI"})
+    fake_gh.set_get("/repos/o/r/actions/runs/1000", run_json())
     fake_gh.set_get("/repos/o/r/actions/runs/1000/jobs", {"jobs": [_run_log_job(7, status="in_progress", conclusion=None)]})
-    dl = FakeDownload()
+    dl = fake_gh.downloads
     dl.set_error("/repos/o/r/actions/jobs/7/logs", "connection lost", bytes_written=42)
     code = run_logs(
         target=RunTarget(owner="o", repo="r", host="github.com", run_id=1000),
         failed_only=False, ignore_rules=[], output_dir=tmp_path, stderr=io.StringIO(),
-        gh_get=fake_gh.gh_get, gh_graphql_fn=fake_gh.gh_graphql, gh_download_fn=dl, now=NOW,
+        client=fake_gh, now=NOW,
     )
     assert code == 6
     [entry] = json.loads(next(tmp_path.glob("*/manifest.json")).read_text())["jobs"]

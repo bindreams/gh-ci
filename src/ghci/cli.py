@@ -7,13 +7,13 @@ import sys
 import traceback
 from enum import IntEnum
 from pathlib import Path
-from typing import Any, Callable, TextIO
+from typing import TextIO
 
 import pytimeparse2
 
 from ghci.clock import Clock, RealClock
 from ghci.colors import Palette, decide_color
-from ghci.github import GitHub, GitHubError
+from ghci.github import Client, GitHub, GitHubError
 from ghci.ignore import IgnoreParseError, IgnoreRule, parse_ignore
 from ghci.logs import run_logs
 from ghci.status import evaluate_snapshot
@@ -53,9 +53,7 @@ _EXIT_CODE_HELP = (
 def main(
     argv: list[str] | None = None,
     *,
-    gh_get: Callable[..., Any] | None = None,
-    gh_graphql_fn: Callable[..., dict] | None = None,
-    gh_download_fn: Callable[..., int] | None = None,
+    client: Client | None = None,
     stdout: TextIO | None = None,
     stderr: TextIO | None = None,
     clock: Clock | None = None,
@@ -82,18 +80,15 @@ def main(
         return int(ExitCode.OK)
 
     try:
-        github = GitHub()
-        gh_get = gh_get or github.get
-        gh_graphql_fn = gh_graphql_fn or github.graphql
-        gh_download_fn = gh_download_fn or github.download
+        client = client or GitHub()
         if args.subcommand == "status":
-            return _do_status(args, gh_get=gh_get, gh_graphql_fn=gh_graphql_fn,
+            return _do_status(args, gh_get=client.get, gh_graphql_fn=client.graphql,
                               out=out, err=err, palette=palette)
         if args.subcommand == "watch":
             from ghci.watch.loop import run_watch, timeout_summary
             from ghci.watch.retry import DeadlineReached
             try:
-                return _do_watch(args, gh_get=gh_get, gh_graphql_fn=gh_graphql_fn,
+                return _do_watch(args, gh_get=client.get, gh_graphql_fn=client.graphql,
                                  out=out, err=err, clock=clk, run_watch_fn=run_watch,
                                  palette=palette)
             except DeadlineReached:
@@ -101,8 +96,7 @@ def main(
                 print(summary, file=out)
                 return code
         if args.subcommand == "logs":
-            return _do_logs(args, gh_get=gh_get, gh_graphql_fn=gh_graphql_fn,
-                            gh_download_fn=gh_download_fn, err=err, palette=palette)
+            return _do_logs(args, client=client, err=err, palette=palette)
     except KeyboardInterrupt:
         print(palette.style("Interrupted", color="red"), file=err)
         return int(ExitCode.SIGINT)
@@ -180,8 +174,8 @@ def _do_watch(args, *, gh_get, gh_graphql_fn, out, err, clock, run_watch_fn, pal
     return code
 
 
-def _do_logs(args, *, gh_get, gh_graphql_fn, gh_download_fn, err, palette: Palette) -> int:
-    target_result = _resolve_or_exit_2(args.target, gh_get=gh_get, err=err, palette=palette)
+def _do_logs(args, *, client: Client, err, palette: Palette) -> int:
+    target_result = _resolve_or_exit_2(args.target, gh_get=client.get, err=err, palette=palette)
     if isinstance(target_result, int):
         return target_result
     target = target_result
@@ -197,9 +191,7 @@ def _do_logs(args, *, gh_get, gh_graphql_fn, gh_download_fn, err, palette: Palet
         ignore_rules=rules,
         output_dir=output_dir,
         stderr=err,
-        gh_get=gh_get,
-        gh_graphql_fn=gh_graphql_fn,
-        gh_download_fn=gh_download_fn,
+        client=client,
         palette=palette,
     )
 

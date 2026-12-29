@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import shlex
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import pytest
 
-from ghci.ignore import IgnoreParseError, IgnoreRule, ignore_arg, ignore_prefix, matches, parse_ignore
+from ghci.ignore import IgnoreParseError, IgnoreRule, ignore_arg, ignore_prefix, ignored, matches, parse_ignore
+from ghci.snapshot import Check, Run, State
 
 
 @dataclass
@@ -154,3 +155,18 @@ def test_matches_multiple_rules_any():
 
 def test_matches_empty_rules_never_matches():
     assert not matches(_Item(kind="actions", name="x", workflow_name="CI"), [])
+
+
+# ignored =====
+
+
+@pytest.mark.parametrize("rule, job, check", [
+    ("job:CI", True, False), ("workflow:Tests", True, False), ("check:CI", False, True),
+    ("job:Tests", False, False), ("workflow:CI", False, False), ("check:Tests", False, False),
+])
+def test_rule_ignores_a_job_or_another_apps_check(rule, job, check):
+    run = Run(id=1, workflow_name="Tests", url="u", state=State.PASSED)
+    ci = Check(id=2, name="CI", run=run, status="completed", conclusion="success", state=State.PASSED, url="u",
+               started_at=None, completed_at=None)
+    rules = [parse_ignore(rule)]
+    assert (ignored(ci, rules), ignored(replace(ci, run=None), rules)) == (job, check)

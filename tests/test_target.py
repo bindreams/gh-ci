@@ -67,12 +67,12 @@ def test_run_url_plain():
     assert t == RunTarget(owner="foo", repo="bar", host="github.com", run_id=9876)
 
 
-def test_run_url_with_attempts_ignored():
+def test_run_url_with_attempt():
     t = resolve_target(
         "https://github.com/foo/bar/actions/runs/9876/attempts/3",
         gh_get=_fake_gh_get(),
     )
-    assert t == RunTarget(owner="foo", repo="bar", host="github.com", run_id=9876)
+    assert t == RunTarget(owner="foo", repo="bar", host="github.com", run_id=9876, attempt=3)
 
 
 # Job URLs =====

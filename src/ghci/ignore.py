@@ -4,6 +4,8 @@ import shlex
 from dataclasses import dataclass
 from typing import Iterable, Protocol
 
+from ghci.snapshot import Check
+
 
 class IgnoreParseError(ValueError):
     """Raised when --ignore <value> cannot be parsed."""
@@ -59,6 +61,15 @@ def ignore_arg(item: _MatchableCheckItem) -> str:
     """The --ignore value that skips item, quoted for a POSIX shell: names come
     from workflow authors and may hold quotes or `$(...)`."""
     return shlex.quote(f"{ignore_prefix(item)}:{item.name}")
+
+
+def ignored(check: Check, rules: Iterable[IgnoreRule]) -> bool:
+    def matched_by(rule: IgnoreRule) -> bool:
+        if check.run is None:
+            return rule == IgnoreRule("check", check.name)
+        return rule in (IgnoreRule("job", check.name), IgnoreRule("workflow", check.run.workflow_name or ""))
+
+    return any(matched_by(rule) for rule in rules)
 
 
 def matches(item: _MatchableCheckItem, rules: Iterable[IgnoreRule]) -> bool:

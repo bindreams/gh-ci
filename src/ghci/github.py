@@ -9,7 +9,7 @@ import subprocess
 import time
 from math import inf
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Mapping, Sequence
+from typing import Any, Awaitable, Callable, Mapping, Protocol, Sequence
 
 import anyio
 import httpx
@@ -185,6 +185,16 @@ def api_url(host: str) -> tuple[str, str]:
 REQUEST_LIMIT = 60.0
 # Seconds without any new text in a log before its download counts as broken off. Logs can be too large for a total.
 SILENCE_LIMIT = 30.0
+
+
+class Client(Protocol):
+    """What gh-ci asks of GitHub."""
+
+    def get(self, path: str, *, host: str, paginate: bool = False) -> Any: ...
+
+    def graphql(self, query: str, *, host: str, **variables: Any) -> dict: ...
+
+    def download(self, path: str, dest: Path, *, host: str) -> int: ...
 
 
 class GitHub:
