@@ -99,6 +99,13 @@ def test_missing_field_is_named(fake_gh, field):
         fetch(PR, fake_gh)
 
 
+@pytest.mark.parametrize("checks, suites", [([None], []), ([], [None])], ids=["checks", "suites"])
+def test_empty_entry_in_a_list_is_an_error(fake_gh, checks, suites):
+    _pr(fake_gh, commit_json(checks, suites))
+    with pytest.raises(GitHubError, match="nodes"):
+        fetch(PR, fake_gh)
+
+
 # States =====
 
 

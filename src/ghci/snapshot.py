@@ -211,7 +211,10 @@ class _Pages:
         """`page` is None if the connection does not exist."""
         self.more = page is not None and _field(page, "pageInfo", "hasNextPage")
         if page is not None:
-            self.nodes += _field(page, "nodes")
+            nodes = _field(page, "nodes")
+            if None in nodes:
+                raise GitHubError("GitHub's answer has an empty entry in nodes")
+            self.nodes += nodes
             self.after = page["pageInfo"].get("endCursor")
 
 
