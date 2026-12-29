@@ -3,7 +3,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any
 
 from ghci.checks import fetch_workflow_tip_run
 from ghci.github import Client, GitHubError, GitHubTransientError, field
@@ -169,7 +168,7 @@ query($owner: String!, $repo: String!, $oid: GitObjectID!,
   }
 }
 fragment suite on CheckSuite {
-  databaseId status conclusion
+  databaseId status conclusion updatedAt
   workflowRun { databaseId url workflow { name } }
 }
 """.strip()
@@ -180,7 +179,7 @@ def _fetch_pr(target: PrTarget, client: Client) -> Snapshot:
     commit = field(pr, "head", "sha")
     contexts, suites = _Pages(), _Pages()
     checks: list[Check] = []
-    runs: dict[int, Run] = {}
+    runs: _Runs = {}
     while contexts.more or suites.more:
         answer = client.graphql(
             _CHECKS_QUERY, host=target.host, owner=target.owner, repo=target.repo, oid=commit,
@@ -199,7 +198,7 @@ def _fetch_pr(target: PrTarget, client: Client) -> Snapshot:
         if suites.more:
             for suite in suites.add(field(found, "checkSuites")):
                 _suite_run(suite, runs)
-    return Snapshot(commit=commit, runs=tuple(runs.values()), checks=tuple(checks))
+    return Snapshot(commit=commit, runs=tuple(run for _, run in runs.values()), checks=tuple(checks))
 
 
 class _Pages:
@@ -220,7 +219,10 @@ class _Pages:
         return nodes
 
 
-def _suite_run(suite: dict, runs: dict[int, Run]) -> Run | None:
+_Runs = dict[int, tuple[dict, Run]]  # by ID: the suite as first read, and its run
+
+
+def _suite_run(suite: dict, runs: _Runs) -> Run | None:
     """The suite's workflow run, from `runs` or added to it; None if another app made the suite."""
     answer = suite.get("workflowRun")
     if answer is None:
@@ -228,12 +230,16 @@ def _suite_run(suite: dict, runs: dict[int, Run]) -> Run | None:
     run_id = field(answer, "databaseId")
     # The first state read stays: a later one could say ended although an earlier page lacks the last job.
     if run_id not in runs:
-        runs[run_id] = Run(id=run_id, workflow_name=(answer.get("workflow") or {}).get("name"), url=field(answer, "url"),
-                           state=_state(field(suite, "status").lower(), _lower(suite.get("conclusion"))))
-    return runs[run_id]
+        run = Run(id=run_id, workflow_name=(answer.get("workflow") or {}).get("name"), url=field(answer, "url"),
+                  state=_state(field(suite, "status").lower(), _lower(suite.get("conclusion"))))
+        runs[run_id] = suite, run
+    first, run = runs[run_id]
+    if first["status"] == "COMPLETED" and suite != first:
+        raise GitHubTransientError(f"run {run_id} was started again while its checks were read")
+    return run
 
 
-def _check(node: dict, runs: dict[int, Run]) -> Check:
+def _check(node: dict, runs: _Runs) -> Check:
     kind = field(node, "__typename")
     if kind == "CheckRun":
         status, conclusion = field(node, "status").lower(), _lower(node.get("conclusion"))

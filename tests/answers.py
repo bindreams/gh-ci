@@ -19,10 +19,10 @@ def job_json(job_id: int, name: str = "build", *, run_id: int = 1000, status: st
 
 
 def suite_node(suite_id: int, run_id: int | None = None, *, workflow: str = "CI", status: str = "COMPLETED",
-               conclusion: str | None = "SUCCESS") -> dict:
+               conclusion: str | None = "SUCCESS", updated: str = "U") -> dict:
     run = None if run_id is None else {
         "databaseId": run_id, "url": f"https://github.com/o/r/actions/runs/{run_id}", "workflow": {"name": workflow}}
-    return {"databaseId": suite_id, "status": status, "conclusion": conclusion, "workflowRun": run}
+    return {"databaseId": suite_id, "status": status, "conclusion": conclusion, "updatedAt": updated, "workflowRun": run}
 
 
 def check_node(check_id: int, name: str = "build", *, suite: dict, status: str = "COMPLETED",

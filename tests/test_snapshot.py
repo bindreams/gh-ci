@@ -73,6 +73,18 @@ def test_run_first_seen_without_its_job_keeps_that_state(fake_gh):
     assert {r.id: r.state for r in fetch(PR, fake_gh).runs} == {100: State.RUNNING, 200: State.PASSED}
 
 
+@pytest.mark.parametrize("rerun", [
+    suite_node(1, 100, status="QUEUED", conclusion=None, updated="V"), suite_node(1, 100, updated="V"),
+], ids=["started", "ended"])
+def test_rerun_between_two_pages_is_worth_another_try(fake_gh, rerun):
+    before = suite_node(1, 100)
+    _pr(fake_gh,
+        commit_json([check_node(11, "a", suite=before)], [before], checks_next="C1"),
+        commit_json([check_node(12, "b", suite=rerun)]))
+    with pytest.raises(GitHubTransientError, match="run 100"):
+        fetch(PR, fake_gh)
+
+
 def test_another_page_without_its_cursor_is_an_error(fake_gh):
     answer = commit_json([], [])
     answer["repository"]["object"]["checkSuites"]["pageInfo"]["hasNextPage"] = True

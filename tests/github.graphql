@@ -23,6 +23,8 @@ type CheckRun {
 }
 type StatusContext { context: String! state: String! targetUrl: URI createdAt: DateTime! }
 type CheckSuiteConnection { nodes: [CheckSuite] pageInfo: PageInfo! }
-type CheckSuite { databaseId: Int status: String! conclusion: String workflowRun: WorkflowRun }
+type CheckSuite {
+  databaseId: Int status: String! conclusion: String updatedAt: DateTime! workflowRun: WorkflowRun
+}
 type WorkflowRun { databaseId: Int url: URI! workflow: Workflow! }
 type Workflow { name: String! }
