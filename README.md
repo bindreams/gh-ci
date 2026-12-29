@@ -72,7 +72,7 @@ Pipe stdout if you want to capture just the summary.
 
 ## Logs output
 
-`gh-ci logs <target>` downloads each job's log into `<download-dir>/gh-ci-<run_id>-<UTC-timestamp>/`. Default download dir is `platformdirs.user_downloads_dir()` (macOS: `~/Downloads`; Linux: XDG; Windows: Known Folders). Override with `--output-dir`.
+`gh-ci logs <target>` downloads each job's log into `<download-dir>/gh-ci-<run_id>-<UTC-timestamp>/`. Default download dir is `platformdirs.user_downloads_dir()` (macOS: `~/Downloads`; Linux: XDG; Windows: Known Folders). Override with `--output-dir`. If the directory exists, a number is added to its name.
 
 Each per-run directory contains:
 - `<job_id>-<sanitized-name>.log` — completed job logs.

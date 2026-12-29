@@ -5,7 +5,7 @@ from enum import Enum
 from typing import Any, Callable, Literal
 from urllib.parse import quote
 
-from ghci.github import GitHubError
+from ghci.github import GitHubError, field
 
 
 CheckKind = Literal["actions", "check_run", "status_context"]
@@ -436,7 +436,7 @@ def fetch_workflow_run_for_sha(
     )
     data = gh_get(path, host=host, paginate=True)
     this_repo = f"{owner}/{repo}".lower()
-    for run in data.get("workflow_runs", []):
+    for run in field(data, "workflow_runs"):
         head_repo = (run.get("head_repository") or {}).get("full_name") or ""
         if head_repo.lower() == this_repo:
             return run
@@ -460,7 +460,7 @@ def fetch_branch_tip(
         if e.status == 404:
             raise EmptyTargetError(f"Branch {branch!r} not found in {owner}/{repo}.") from e
         raise
-    return data["commit"]["sha"]
+    return field(data, "commit", "sha")
 
 
 def fetch_workflow_tip_run(

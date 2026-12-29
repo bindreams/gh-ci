@@ -33,6 +33,7 @@ class RunTarget:
     repo: str
     host: str
     run_id: int
+    attempt: int | None = None  # None: the latest
 
 
 @dataclass(frozen=True)
@@ -79,7 +80,7 @@ _PR_RE = re.compile(
 )
 _RUN_RE = re.compile(
     r"^/(?P<owner>[^/]+)/(?P<repo>[^/]+)/actions/runs/(?P<run>\d+)"
-    r"(?:/attempts/\d+)?/?$",
+    r"(?:/attempts/(?P<attempt>\d+))?/?$",
     re.IGNORECASE,
 )
 _JOB_RE = re.compile(
@@ -139,6 +140,7 @@ def resolve_target(url: str, *, gh_get: GhGetFn) -> ResolvedTarget:
             repo=m["repo"],
             host=host,
             run_id=int(m["run"]),
+            attempt=int(m["attempt"]) if m["attempt"] else None,
         )
 
     # Workflow URL.
